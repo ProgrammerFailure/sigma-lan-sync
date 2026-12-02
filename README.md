@@ -1,3 +1,8 @@
+# NOTICE
+
+This is a fork of DJLegends1011's Sigma Lan Sync extension. Its aim is faster and more efficient syncing. While I am familiar with programming, I DO NOT have any experience with this language, environment, or type of code. This is entirely vibecoded and frankly I do not understand the code contained here. I recommend you avoid installing it if you care about reliability and predictable behavior, because I can only assure you that it has worked so far, not that it is certain to work.
+
+
 # LAN Sync for Project Σ
 
 **Keeps two Project Σ installs (a phone and a desktop, say) in step over your home network.** Pair them once, then copy characters, chats, lorebooks and the rest from one to the other, by hand or on a schedule. Modelled on TauriTavern's LAN Sync.
