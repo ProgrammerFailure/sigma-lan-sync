@@ -1,0 +1,39 @@
+
+# 2026-12-01 16:36:32.779953
++Y
+
+# 2026-12-01 16:36:45.902544
++/he
+
+# 2026-12-01 16:36:54.757974
++/ask
+
+# 2026-12-01 16:37:07.288385
++Inspect this code base and determine what it does
+
+# 2026-12-01 16:38:01.181198
++Y
+
+# 2026-12-01 16:38:17.161581
++A
+
+# 2026-12-01 16:42:35.633511
++D
+
+# 2026-12-01 16:48:01.728728
++This extension has numerous limitations. 1) It completely fails to do transfers >= 2GB. 2) It is atomic, which is quite a hassle with very large transfers. Attempt to ascertain the difficulty of modifying these problems.
+
+# 2026-12-01 16:48:42.986907
++Y
+
+# 2026-12-01 16:53:11.411292
++N
+
+# 2026-12-01 16:53:14.872880
++/models
+
+# 2026-12-01 16:53:21.833370
++/models nvidia
+
+# 2026-12-01 16:53:28.590015
++/models nvidia_nim/Nvidia

@@ -211,6 +211,10 @@ export const presetBlocksContent = (blocks) => (Array.isArray(blocks) ? blocks :
 
 export const worldContent = (doc) => doc?.data ?? {};
 
+// a char-linked extension row for its digest: the owner (and a persona it points at) is remapped by the merge,
+// so it never enters the hash; the row's own columns do
+const extRowForDigest = ({ char_id, persona_id, ...rest }) => rest;
+
 function fileAvatarHash(filePath, cacheMap, id) {
     try {
         const st = fs.statSync(filePath);
@@ -242,10 +246,12 @@ export function buildManifestFromDb(db, paths, store, { datasets = DATASETS, inc
         characters: [],
         chats: [],
         worlds: [],
+        globalWorlds: [],
         personas: [],
         presets: [],
         playlists: [],
         backgrounds: [],
+        backgroundBindings: [],
         settings: [],
         appStore: [],
         unboundStudio: [],
@@ -272,6 +278,45 @@ export function buildManifestFromDb(db, paths, store, { datasets = DATASETS, inc
         try {
             studioRows = db.prepare('SELECT id, char_id, name, draft, messages, profile_id, updated_at FROM studio_sessions ORDER BY char_id, id').all();
         } catch { /* ignore if table absent */ }
+
+        // An enabled extension's tables with a char_id column belong to that character: their rows join its
+        // digest so a change there plans a pull. Tables only one device enables are simply absent on that side
+        // and are never compared (the merge skips them too), so an uninstalled extension cannot plan forever.
+        const charExtTables = new Map();
+        if (want.has('characters')) {
+            for (const ext of enabledLanSyncExtensions(db)) {
+                for (const table of ext.tables) {
+                    try {
+                        const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+                        if (!exists) continue;
+                        const cols = db.pragma(`table_info("${table}")`).map(c => c.name);
+                        if (!cols.includes('char_id')) continue;
+                        const byChar = new Map();
+                        for (const r of db.prepare(`SELECT * FROM "${table}"`).all()) {
+                            if (!r.char_id) continue;
+                            if (!byChar.has(r.char_id)) byChar.set(r.char_id, []);
+                            byChar.get(r.char_id).push(r);
+                        }
+                        charExtTables.set(table, byChar);
+                    } catch { /* ignore a table this version cannot read */ }
+                }
+            }
+        }
+        const charExt = (charId) => {
+            const out = [];
+            for (const [table, byChar] of charExtTables) {
+                const rows = byChar.get(charId);
+                if (!rows?.length) continue;
+                let updatedAt = 0;
+                for (const r of rows) updatedAt = Math.max(updatedAt, Number(r.updated_at) || 0);
+                out.push({
+                    table,
+                    digest: sha256(rows.map(r => canon(extRowForDigest(r))).sort().join('\n')),
+                    updatedAt,
+                });
+            }
+            return out;
+        };
 
         const tagsByChar = new Map();
         for (const r of tagRows) {
@@ -345,6 +390,7 @@ export function buildManifestFromDb(db, paths, store, { datasets = DATASETS, inc
                 ...new Set(vList.map(v => `${v.created_at ?? 0}:${sha256(String(v.data ?? ''))}`)),
             ];
             const charAliases = aliasesByChar.get(c.id) || [];
+            const extEntries = charExt(c.id);
             let creator = '';
             let createDate = '';
             try {
@@ -374,6 +420,7 @@ export function buildManifestFromDb(db, paths, store, { datasets = DATASETS, inc
                     updateLocked: !!c.update_locked,
                     worlds: worldsByChar.get(c.id) || [],
                 })),
+                ...(extEntries.length ? { ext: extEntries } : {}),
             });
         }
     }
@@ -478,6 +525,16 @@ export function buildManifestFromDb(db, paths, store, { datasets = DATASETS, inc
                 digest: sha256(`${w.data}|${entries.map(e => `${e.uid}:${e.data}`).join('\n')}${wsPart}`),
             });
         }
+        // the active lorebooks and their order; a placeholder world is only a link, not a book to activate
+        try {
+            const gwRows = db.prepare(`
+                SELECT gw.world_name, gw.pos FROM global_worlds gw
+                JOIN worlds w ON w.name = gw.world_name
+                WHERE w.placeholder = 0
+                ORDER BY gw.world_name
+            `).all();
+            manifest.globalWorlds = gwRows.map(r => ({ name: r.world_name, pos: Number(r.pos) || 0 }));
+        } catch { /* ignore if table absent */ }
     }
 
     if (want.has('personas')) {
@@ -583,6 +640,30 @@ export function buildManifestFromDb(db, paths, store, { datasets = DATASETS, inc
                 digest: sha256(canon({ displayName: b.display_name, contentHash: b.content_hash, size: b.size })),
             });
         }
+        // the wallpapers bound to the global, character and chat scopes. A binding is named by its scope and
+        // owner and points at the wallpaper by file, so the same picture under another id still matches
+        try {
+            const binds = db.prepare(`
+                SELECT b.scope, b.char_id, b.chat_id, bg.file AS background_file,
+                       b.fit, b.opacity, b.blur, b.brightness, b.saturate, b.render_width, b.updated_at
+                FROM background_bindings b
+                LEFT JOIN backgrounds bg ON bg.id = b.background_id
+                ORDER BY b.scope, b.char_id, b.chat_id
+            `).all();
+            manifest.backgroundBindings = binds.map(b => ({
+                scope: b.scope,
+                charId: b.char_id || null,
+                chatId: b.chat_id || null,
+                file: b.background_file || null,
+                fit: b.fit,
+                opacity: b.opacity,
+                blur: b.blur,
+                brightness: b.brightness,
+                saturate: b.saturate,
+                renderWidth: b.render_width ?? null,
+                updatedAt: Number(b.updated_at) || 0,
+            }));
+        } catch { /* ignore if table absent */ }
     }
 
     if (want.has('settings')) {

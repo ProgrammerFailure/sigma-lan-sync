@@ -1,7 +1,12 @@
 // The two ways the server half talks: to its own Σ over the public HTTP API (so every write it makes is a
 // write like the app's own: guarded, reported on the change feed, seen by every open tab), and to a paired
 // device's server half with signed requests.
+import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
+import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
 import { signHeaders } from './crypto.js';
 
 const EXT_ROOT = '/api/ext/lan-sync';
@@ -88,11 +93,15 @@ export function localClient(base) {
 /** A client for a paired device's server half: every request signed with the pair's secret. */
 export function peerClient({ address, deviceId, secret }) {
     const base = `http://${address}`;
+    const sign = (method, full, bodyText) => {
+        const headers = signHeaders({ deviceId, secret }, method, full, bodyText);
+        if (method !== 'GET') headers['Content-Type'] = 'application/json';
+        return headers;
+    };
     const request = async (path, { method = 'GET', json, signal, timeout = 30_000, ok = true } = {}) => {
         const full = `${EXT_ROOT}${path}`;
         const bodyText = method === 'GET' ? '' : JSON.stringify(json ?? {});
-        const headers = signHeaders({ deviceId, secret }, method, full, bodyText);
-        if (method !== 'GET') headers['Content-Type'] = 'application/json';
+        const headers = sign(method, full, bodyText);
         let resp;
         try {
             resp = await fetch(`${base}${full}`, { method, headers, body: method === 'GET' ? undefined : bodyText, signal: withTimeout(signal, timeout) });
@@ -103,9 +112,86 @@ export function peerClient({ address, deviceId, secret }) {
         if (ok && !resp.ok) throw await errorOf(resp);
         return resp;
     };
+    /**
+     * Fetch a response body straight onto disk. Uses node:http rather than fetch because a snapshot of a large
+     * library is prepared before the first byte is sent, and fetch's built-in 5 minute header timeout would give
+     * up on it; this waits as long as the pair is alive and the caller's signal allows. `timeout` (ms, 0 = none)
+     * adds a deadline; `compress` asks for gzip and transparently inflates it. The write is atomic: a temp file
+     * is renamed onto `dst` only on success, and partial output is removed on error. `dst` itself is never
+     * truncated before the response is complete.
+     */
+    const download = async (routePath, { dst, method = 'POST', json, signal, timeout = 0, compress = false } = {}) => {
+        const full = `${EXT_ROOT}${routePath}`;
+        const bodyText = method === 'GET' ? '' : JSON.stringify(json ?? {});
+        const headers = sign(method, full, bodyText);
+        if (method !== 'GET') headers['Content-Length'] = String(Buffer.byteLength(bodyText));
+        // `Accept-Encoding` isn't part of the signed request; response framing isn't signed either
+        if (compress) headers['Accept-Encoding'] = 'gzip';
+        const url = new URL(base);
+        const abortSignal = withTimeout(signal, timeout);
+        const status = await new Promise((resolve, reject) => {
+            let tmpDst = null;
+            let settled = false;
+            const cleanupTmp = () => {
+                if (tmpDst) { try { fs.unlinkSync(tmpDst); } catch { /* ignore */ } tmpDst = null; }
+            };
+            const settleReject = (err) => {
+                if (settled) return;
+                settled = true;
+                cleanupTmp();
+                reject(err);
+            };
+            const req = http.request({
+                hostname: url.hostname.replace(/^\[(.*)\]$/, '$1'),
+                port: url.port || 80,
+                path: full,
+                method,
+                headers,
+                signal: abortSignal,
+            }, (resp) => {
+                if (resp.statusCode < 200 || resp.statusCode >= 300) {
+                    let text = '';
+                    resp.setEncoding('utf8');
+                    resp.on('data', (chunk) => { text += chunk; });
+                    resp.on('error', settleReject);
+                    resp.on('end', () => {
+                        let said = '';
+                        try { said = JSON.parse(text)?.error || ''; } catch { /* not JSON */ }
+                        const err = new Error(said || text.slice(0, 200) || `HTTP ${resp.statusCode}`);
+                        err.status = resp.statusCode;
+                        settleReject(err);
+                    });
+                    return;
+                }
+                try {
+                    fs.mkdirSync(path.dirname(dst), { recursive: true });
+                    tmpDst = `${dst}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+                    const out = fs.createWriteStream(tmpDst);
+                    const encoded = String(resp.headers['content-encoding'] || '').toLowerCase();
+                    const streams = encoded === 'gzip' ? [resp, createGunzip(), out] : [resp, out];
+                    pipeline(streams).then(() => {
+                        if (settled) return;
+                        try {
+                            fs.renameSync(tmpDst, dst);
+                            tmpDst = null;
+                            settled = true;
+                            resolve(resp.statusCode);
+                        } catch (e) { settleReject(e); }
+                    }, settleReject);
+                } catch (e) { settleReject(e); }
+            });
+            req.on('error', (e) => {
+                if (signal?.aborted || abortSignal.aborted) return settleReject(e);
+                settleReject(new Error(`could not reach ${address}: ${e.code || e.message}`));
+            });
+            req.end(method === 'GET' ? undefined : bodyText);
+        });
+        return { status };
+    };
     return {
         address,
         request,
+        download,
         json: async (path, opts) => (await request(path, opts)).json(),
     };
 }

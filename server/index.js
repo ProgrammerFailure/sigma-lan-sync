@@ -4,7 +4,8 @@
 //   peer (/peer/*: signed with a paired device's secret, read-only views of this library).
 // A paired device can read this library and ask it to pull; nothing a peer sends writes here directly.
 import fs from 'node:fs';
-import { Readable } from 'node:stream';
+import { Readable, pipeline } from 'node:stream';
+import zlib from 'node:zlib';
 import { parsePairLink, buildPairLink } from '../client/pair-link.js';
 import { randomId, keyPair, deriveSecret, shortCode, hmac, safeEqual, verifySignature } from './crypto.js';
 import { makeStore, deviceName } from './store.js';
@@ -748,12 +749,14 @@ export function register(router, ctx) {
     router.post('/peer/db-snapshot', signed, (req, res, next) => {
         const includeConnections = req.body?.includeConnections === true;
         const includeSecrets = req.body?.includeSecrets === true;
+        // an older peer sends no selection: send the whole (scrubbed) library as before
+        const selection = req.body?.selection && typeof req.body.selection === 'object' ? req.body.selection : null;
         let tmpFile = null;
         try {
-            tmpFile = createDbSnapshot(req.db, { includeConnections, includeSecrets });
+            tmpFile = createDbSnapshot(req.db, { includeConnections, includeSecrets, selection });
             const stat = fs.statSync(tmpFile);
             res.setHeader('Content-Type', 'application/x-sqlite3');
-            res.setHeader('Content-Length', String(stat.size));
+            res.setHeader('Vary', 'Accept-Encoding');
             const stream = fs.createReadStream(tmpFile);
             const cleanup = () => {
                 if (tmpFile) {
@@ -763,9 +766,17 @@ export function register(router, ctx) {
                 }
             };
             res.on('close', cleanup);
-            stream.on('end', cleanup);
-            stream.on('error', (err) => { cleanup(); next(err); });
-            stream.pipe(res);
+            res.on('finish', cleanup);
+            // optional gzip: only when the peer asks. A compressed length isn't known, so it's omitted;
+            // cleanup waits for output to finish, not just the source to end.
+            const acceptsGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] || '').toLowerCase());
+            if (acceptsGzip) {
+                res.setHeader('Content-Encoding', 'gzip');
+                pipeline(stream, zlib.createGzip(), res, (err) => { if (err) { cleanup(); next(err); } });
+            } else {
+                res.setHeader('Content-Length', String(stat.size));
+                pipeline(stream, res, (err) => { if (err) { cleanup(); next(err); } });
+            }
         } catch (e) {
             if (tmpFile) { try { fs.unlinkSync(tmpFile); } catch { /* ignore */ } }
             next(e);

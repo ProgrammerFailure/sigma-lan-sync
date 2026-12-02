@@ -1,4 +1,5 @@
 import { isAllowedAppStoreKey } from './manifest.js';
+import { canon } from './crypto.js';
 // The plan a pull runs: what the source holds that this library lacks or holds differently, and (in Mirror)
 // what this library holds that the source does not. Pure, so it is tested on its own.
 //
@@ -66,7 +67,9 @@ export function makePlan(source, target, { datasets, mode, overwrite }) {
         personas: { create: [], update: [], delete: [] },
         presets: { create: [], update: [], delete: [] },
         playlists: { create: [], update: [], delete: [] },
-        backgrounds: { create: [], update: [], delete: [] },
+        backgrounds: { create: [], update: [], delete: [], bindings: false },
+        // the global lorebook ordering: one small list, replaced as a whole when it differs
+        globalWorlds: { put: false },
         settings: { put: [] },
         appStore: { put: [] },
         unboundStudio: { put: [], delete: [] },
@@ -110,14 +113,25 @@ export function makePlan(source, target, { datasets, mode, overwrite }) {
             }
             const tgtVerKeys = new Set(t.versionKeys || []);
             const versions = Array.isArray(s.versionKeys) && s.versionKeys.some(k => !tgtVerKeys.has(k));
-            if (!card && !meta && !media && !syncStudio && !studioKept && !versions) continue;
+            // a planned extension's rows that hang off this character (x_<ext>_* with char_id); only tables both
+            // devices enable are compared, so an extension one side lacks never plans every pull forever
+            const srcExt = new Map((s.ext || []).map(e => [e.table, e]));
+            const tgtExt = new Map((t.ext || []).map(e => [e.table, e]));
+            const extChanged = [...srcExt].filter(([table, e]) => tgtExt.has(table) && tgtExt.get(table).digest !== e.digest);
+            const extKept = extChanged.length > 0 && preferNewer && !extChanged.some(([table, e]) => {
+                const tgt = tgtExt.get(table);
+                return (tgt.updatedAt || t.updatedAt || 0) <= (e.updatedAt || s.updatedAt || 0);
+            });
+            const syncExt = extChanged.length > 0 && !extKept;
+            if (!card && !meta && !media && !syncStudio && !studioKept && !versions && !syncExt && !extKept) continue;
             const cardMetaKept = (card || meta) && preferNewer && t.updatedAt > s.updatedAt;
             if (cardMetaKept) plan.kept++;
             if (studioKept && !cardMetaKept) plan.kept++;
+            if (extKept && !cardMetaKept) plan.kept++;
             const syncCard = card && !cardMetaKept;
             const syncMeta = meta && !cardMetaKept;
             const syncVersions = versions;
-            if (!syncCard && !syncMeta && !media && !syncStudio && !syncVersions) continue;
+            if (!syncCard && !syncMeta && !media && !syncStudio && !syncVersions && !syncExt) continue;
             plan.characters.update.push({
                 id: s.id,
                 sourceId,
@@ -126,6 +140,7 @@ export function makePlan(source, target, { datasets, mode, overwrite }) {
                 media,
                 ...(syncStudio ? { studio: true } : {}),
                 ...(syncVersions ? { versions: true } : {}),
+                ...(syncExt ? { ext: true } : {}),
             });
         }
         if (mirror) plan.characters.delete = target.characters.filter(t => !sourceChars.has(t.id)).map(t => t.id);
@@ -210,6 +225,14 @@ export function makePlan(source, target, { datasets, mode, overwrite }) {
             plan.worlds.put.push(s.name);
         }
         if (mirror) plan.worlds.delete = target.worlds.filter(t => !sourceNames.has(t.name)).map(t => t.name);
+
+        // the active lorebooks, by name and position: an ordering change is a change like any other. In
+        // incremental a row the source lacks is just left alone, since the merge never removes them
+        const srcGw = source.globalWorlds || [];
+        const tgtGw = new Map((target.globalWorlds || []).map(g => [g.name, g.pos]));
+        const srcGwNames = new Set(srcGw.map(g => g.name));
+        plan.globalWorlds.put = srcGw.some(g => !tgtGw.has(g.name) || tgtGw.get(g.name) !== g.pos)
+            || (mirror && (target.globalWorlds || []).some(g => !srcGwNames.has(g.name)));
     }
 
     if (want.has('personas')) {
@@ -317,6 +340,19 @@ export function makePlan(source, target, { datasets, mode, overwrite }) {
             plan.backgrounds.update.push({ id: s.id, targetId: t.id, file: s.file, name: s.name });
         }
         if (mirror) plan.backgrounds.delete = tgtList.filter(t => !matchedTargetIds.has(t.id)).map(t => t.id);
+
+        // the wallpapers bound to the global/character/chat scopes, identified by scope + owner and compared by
+        // the wallpaper's file and its presentation. Chat ids travel as they are (the merge copies them), so a
+        // chat matched by name under another id keeps its binding on the next pull
+        const bindKey = (b) => `${b.scope}\u0000${b.charId || ''}\u0000${b.chatId || ''}`;
+        const bindVal = (b) => canon([b.file, b.fit, b.opacity, b.blur, b.brightness, b.saturate, b.renderWidth, b.updatedAt]);
+        const srcBinds = source.backgroundBindings || [];
+        const tgtBinds = new Map((target.backgroundBindings || []).map(b => [bindKey(b), b]));
+        const srcBindKeys = new Set(srcBinds.map(bindKey));
+        plan.backgrounds.bindings = srcBinds.some(b => {
+            const t = tgtBinds.get(bindKey(b));
+            return !t || bindVal(t) !== bindVal(b);
+        }) || (mirror && (target.backgroundBindings || []).some(b => !srcBindKeys.has(bindKey(b))));
     }
 
     if (want.has('settings')) {
@@ -475,6 +511,10 @@ export function alignSource(source, target, aliases = {}) {
                 return { ...p, members };
             }),
             backgrounds: source.backgrounds || [],
+            backgroundBindings: (source.backgroundBindings || []).map(b => (
+                b.charId && kept[b.charId] ? { ...b, charId: kept[b.charId] } : b
+            )),
+            globalWorlds: source.globalWorlds || [],
             settings: source.settings || [],
             appStore: source.appStore || [],
             unboundStudio: source.unboundStudio || [],
@@ -492,7 +532,7 @@ export function planCounts(plan) {
         chatsNew: plan.chats.create.length,
         chatsChanged: plan.chats.update.length,
         chatsDeleted: plan.chats.delete.length,
-        lorebooksChanged: plan.worlds.put.length,
+        lorebooksChanged: plan.worlds.put.length + (plan.globalWorlds?.put ? 1 : 0),
         lorebooksDeleted: plan.worlds.delete.length,
         personasNew: (plan.personas?.create || []).length,
         personasChanged: (plan.personas?.update || []).length,
@@ -504,7 +544,7 @@ export function planCounts(plan) {
         playlistsChanged: (plan.playlists?.update || []).length,
         playlistsDeleted: (plan.playlists?.delete || []).length,
         backgroundsNew: (plan.backgrounds?.create || []).length,
-        backgroundsChanged: (plan.backgrounds?.update || []).length,
+        backgroundsChanged: (plan.backgrounds?.update || []).length + (plan.backgrounds?.bindings ? 1 : 0),
         backgroundsDeleted: (plan.backgrounds?.delete || []).length,
         settingsChanged: (plan.settings?.put || []).length + (plan.appStore?.put || []).length,
         connectionsNew: (plan.connections?.create || []).length,
@@ -525,3 +565,55 @@ export const planSize = (plan) => {
         + c.settingsChanged
         + c.connectionsNew + c.connectionsChanged + c.connectionsDeleted;
 };
+
+const idOf = (item) => (typeof item === 'string' ? item : item?.id);
+// an aliased character is named by this library's id in the plan, but its row lives under the source's id
+const remoteCharId = (item) => item?.sourceId ?? item?.id;
+const unique = (values) => [...new Set(values.filter(Boolean))];
+
+/**
+ * The rows a pull reads from the source, per table, named by their ids on the source (worlds by name).
+ * `mergeSnapshotIntoDb` reads exactly these for creates and updates; delete entries need no source rows.
+ * A delta snapshot built from this set carries everything the plan will copy and nothing else.
+ * @param {object} plan a plan from `makePlan`
+ * @param {object} [source] the aligned source manifest; a created character's chats come from it
+ */
+export function planSelection(plan, source = null) {
+    const arriving = new Set(plan.characters.create.map(idOf));
+    return {
+        characters: unique([
+            ...plan.characters.create.map(idOf),
+            ...plan.characters.update.map(remoteCharId),
+        ]),
+        chats: unique([
+            ...plan.chats.create.map(idOf),
+            ...plan.chats.update.map(idOf),
+            // the merge copies a created character's chats by char_id, so they never appear in chats.create
+            ...(source?.chats || []).filter(c => arriving.has(c?.charId)).map(idOf),
+        ]),
+        worlds: unique(plan.worlds.put),
+        personas: unique([
+            ...plan.personas.create.map(idOf),
+            ...plan.personas.update.map(idOf),
+        ]),
+        presets: unique([
+            ...plan.presets.create.map(idOf),
+            ...plan.presets.update.map(idOf),
+        ]),
+        playlists: unique([
+            ...plan.playlists.create.map(idOf),
+            ...plan.playlists.update.map(idOf),
+        ]),
+        backgrounds: unique([
+            ...plan.backgrounds.create.map(idOf),
+            ...plan.backgrounds.update.map(idOf),
+        ]),
+        unboundStudio: unique(plan.unboundStudio.put.map(idOf)),
+        connections: unique([
+            ...plan.connections.create.map(idOf),
+            ...plan.connections.update.map(idOf),
+        ]),
+        settings: unique(plan.settings.put),
+        appStore: unique(plan.appStore.put),
+    };
+}

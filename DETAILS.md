@@ -1,0 +1,307 @@
+# LAN Sync — Details
+
+This file records what `sigma-lan-sync` does, what changed in the current implementation, and **how much information is processed, compared, and sent**. The numbers below are **rough, order-of-magnitude estimates, not benchmarks**. No speed was measured; **54/54 tests pass** (Node 22 + current Project Σ + `evolutia` sibling). See `README.md` for install/use.
+
+---
+
+## 1. Findings summary (current implementation)
+
+**Problem originally:** transfers over ~2 GB failed outright; every pull shipped the entire SQLite snapshot.
+
+**What changed:**
+
+1. **No full-DB `Buffer`.** DB snapshot download is streamed to disk with `node:http`, not `fetch` + `arrayBuffer`. **Media** downloads are also streamed to disk. No `resp.arrayBuffer()`; no ~2 GB `Buffer` ceiling; `node:http` has no built-in 5-minute header timeout (uses caller `signal`; DB snapshot no timeout; media 120 s). (Snapshot streaming existed; #7a extended streaming to media, #5 added gzip, shared cleanup.)
+2. **No snapshot when nothing changed.** A pull builds a manifest both sides, computes a plan, and if `planSize(plan) === 0`, it **skips `/peer/db-snapshot` and `mergeSnapshotIntoDb`**. (`dryRun`/Check returns earlier.)
+3. **Smaller snapshot (C2).** `/peer/db-snapshot` sends `selection`; `createDbSnapshot(..., {selection})` calls `pruneSnapshot`, then re-`VACUUM`s. Only rows the plan will read are kept for the big tables. **Older peers sending no `selection` get the old whole-scrubbed-library behavior.**
+4. **Manifest fold.** Previously unplanned tables now affect `planSize`: `global_worlds`, `background_bindings`, and char-linked `x_*` extension rows (`ext` digests). No more syncing `globalWorlds`/`backgroundBindings`/`ext` on an empty plan, and no perpetual extension churn. **`x_*` are still not pruned in the snapshot.**
+5. **Optional gzip snapshot.** `/peer/db-snapshot` streams `zlib.createGzip()` when `Accept-Encoding` includes `gzip`; `peer.download(..., {compress:true})` inflates with `zlib.createGunzip`. `Content-Length` is omitted when compressed; `Vary`; non-2xx not compressed. **Only DB snapshot; media not compressed.**
+6. **Atomic output + cleanup.** `peer.download` writes `dst.tmp-...`, renames on success, removes partial temp on error; `dst` isn't truncated before completion. Snapshot `runPull` wraps `peer.download` in `try/finally` so `tmpSnap` is unlinked even if download fails.
+7. **#2 not done.** Source still does full `VACUUM INTO` → scrub → prune → `VACUUM`. Saved **network**, not source temp disk. (Deferred.)
+
+**Honest limits:** still full scan + digests both sides; still full source temp copy + two vacuums; still not row/field-level diff; not every table is pruned; not no-op sync entirely (media scan + re-downloads); no compression for media; no resume; plain HTTP; signed but not encrypted. See §10.
+
+---
+
+## 2. What the extension does
+
+`sigma-lan-sync` (“LAN Sync”) keeps two Project Σ installs in step over a trusted LAN. It is a **server-half extension**: client UI + routes under `/api/ext/lan-sync`, plus pairing/discovery/sync.
+
+- **Discover/pair** two devices (UDP multicast/broadcast every 10 s; QR; manual; six-digit confirm; X25519 → shared secret; HMAC-SHA256 signed requests). Nothing goes to the internet; nothing to the author.
+- **Pair direction:** paired device can **read**; “Upload” asks other side to download.
+- **Datasets** (`DATASETS`): `characters`, `chats`, `lorebooks`, `personas`, `presets`, `playlists`, `backgrounds`, `settings`, `connections`. `connections` off unless ticked; secrets off unless ticked.
+- **Pull (`runPull`)** source→target: manifest both; `alignSource` aliases; `makePlan`; **C2 selection**; `/peer/db-snapshot` (gzip, streamed); `mergeSnapshotIntoDb` one SQLite tx; media streamed; `filesToDelete`/`filesToRename`; `missingExtensions`.
+- **Modes:** `dryRun`/Check; **Incremental** vs **Mirror** (delete); **Exact** vs **Prefer newer**. `planSize`→0 no snapshot. 
+- **Mirror extras:** full-manifest `remoteStudioIds`/`remoteAsstIds`; preset/persona id adoption; `moveBlocker`, message id remap, attachment remap, `remapAssistantIds`.
+- **What it copies:** cards; tags/fav/update_locked; char_aliases; provider_links; char_worlds; gallery `media` + files; studio_sessions + attachments; versions; chats + messages + chat_worlds + attachments + message_attachments; assistant_sessions; lorebooks + world_entries + world_sources + `global_worlds`; personas + persona_worlds + activePersonaId; presets + preset_blocks + activePresetId; playlists + playlist_chars; backgrounds + `background_bindings`; allowlisted `settings` + app_store; `llm_profiles` + secrets if opt-in; **enabled extension `x_*` tables** declared in `lanSync.tables`; `evolutia` files; unbound studio. 
+- **What it scrubs:** `changes`, `x_lan_sync_*`, connections unless opt-in, secrets unless opt-in, non-allowlisted settings/app_store, device-local keys, `activeChatId`, `mobile*`, `ext:lan-sync:*`. `secure_delete`. 
+- **What it writes:** into Σ DB + media folders; Mirror deletes; own `lan-sync` data; temp snapshot; one change notification burst. `mergeDuplicateCharacter` for duplicates. 
+- **What it reads:** whole local library + own settings; source library for paired reads; disk media. 
+- **Doesn’t:** internet; field-level diff; row-level chat diff; #2 filtered construction; compress media; encrypt transport.
+
+---
+
+## 3. High-level pull sequence
+
+For a pull from **source** into **target** (`runPull`):
+
+1. datasets selected; `includeSecrets`; `dryRun`.
+2. `note('Scanning the other device')`; **POST `/peer/manifest`** source → returns source `buildManifestFromDb`. 
+3. `note('Scanning this library')`; build **target** manifest locally (`buildManifestFromDb`). 
+4. `note('Comparing')`; `alignSource(theirs, target, aliases)`; `makePlan(...)`; `planCounts`; `planSize`. 
+5. `dryRun` → return `{counts, errors, aliases, missingExtensions}`. 
+6. If `planSize === 0`, **no snapshot + no merge**. 
+7. If `planSize > 0`: `note('Downloading database snapshot')`; `planSelection(plan, aligned.source)`; **`peer.download('/peer/db-snapshot')`** `POST`, signed; `compress:true`; `datasets`, `includeConnections`, `includeSecrets`, `selection`. `note('Applying database changes')`; `mergeSnapshotIntoDb(...)`; `remoteStudioIds`/`remoteAsstIds`; `tmpSnap` cleanup. 
+8. `note('Checking media files')`; **POST `/peer/files-manifest`**; `buildFileManifest`; remap ids; `need`; **`eachLimited(4)`**; `peer.download('/peer/file/...', {method:'GET', dst, timeout:120_000})`; `mkdir`, atomic rename; clear avatar thumbs; `filesToRename`; `filesToDelete`. 
+9. `setImmediate`; return `{counts, errors, aliases, missingExtensions}`. 
+
+**“Sync”** can run `runPull` one direction, the reverse, or both (UI/buttons). Reverse pull after no changes finds `planSize===0`. Auto-sync uploads. 
+
+---
+
+## 4. Function-level map
+
+### `server/manifest.js`
+- **`DATASETS`** = `characters,chats,lorebooks,personas,presets,playlists,backgrounds,settings,connections`.
+- **`buildManifestFromDb(db, paths, store, {datasets, includeSecrets})`**: read-only full scan; `canon` + `sha256`; `digestCache` for chat message digests; no raw payloads. Produces compact manifest. `PAGE`. 
+- **`isAllowedSettingKey`**, **`isAllowedAppStoreKey`**: allowlists; secret regex; device-local block; connections gating. 
+- **`buildFileManifest`**, **`walk`**: media list `{kind,relPath,size}`; kinds `avatars`, `gallery`, `personas`, `attachments`, `backgrounds`, `ext`. `eachLimited`. 
+- **`chatRows`, `characterWorlds`, `playlistMembers`**: read for digests. 
+- **`installedExtensionIds`, `enabledLanSyncExtensions`**: extension `lanSync.tables/files`; `x_`. 
+- **`extRowForDigest`**: strip `char_id`/`persona_id`. 
+- `globalWorlds`, `backgroundBindings`, `backgrounds`, `appStore`, `connections`, `unboundStudio`, `charAliases`, `providerLinks`, `studioSessions`, `asstSessions`, `versionKeys`. 
+
+### `server/plan.js`
+- **`makePlan(source, target, {datasets,mode,overwrite})`**: pure diff. 
+- **`planSessions`**: studio/assistant diff; `prefer-newer`; `validProfileIds`. 
+- **`alignSource(theirs, target, aliases)`**: alias matching (provider_links, char_aliases, unique name+creator+createDate); remap char ids, playlist members, `backgroundBindings.charId`; `sourceId`. 
+- **`chatKey`**, **`nameKey`**. 
+- **`planCounts`**, **`planSize`**: `kept` not counted. **Fold:** `lorebooksChanged += globalWorlds.put?1`, `backgroundsChanged += bindings?1`, `charactersChanged += ext`. 
+- **`planSelection(plan, source)`**: source-side ids per table; created chars’ chats from source; no rows for deletes. 
+- **`plan.globalWorlds.put`**, **`plan.backgrounds.bindings`**, **`plan.characters.update[].ext`**, **`plan.personas.update[].base/ext`**, **`plan.chats.update[].base/asst`**. 
+
+### `server/sync.js`
+- **`datasetsOf`**, **`resolveMediaFile`**. 
+- **`runPull`**: §3. `note`, `errors`, `eachLimited`, `setImmediate`. 
+- **`createDbSnapshot(db, {includeConnections, includeSecrets, selection})`**: `VACUUM INTO`; `ATTACH`; scrub; `secure_delete`; reopen; `foreign_keys=OFF`; `pruneSnapshot`; `VACUUM`. **Full `VACUUM INTO` first.** 
+- **`pruneSnapshot`**: `cell` selection; `notIn` preserves NULL; ordered; FK off. **Only listed tables pruned.** 
+- **`mergeSnapshotIntoDb`**: `ATTACH remote`; `foreign_keys=OFF`; `writableCols`, `upsertSql`; `adoptId`; `tablesWithColumn`; `adoptSetting`; `ensureWorldPlaceholder`; `nextLocalSnapId`; `heldKeysFor`; `pkKey`; `rowTimestamp`; `moveBlocker`; `remapAssistantIds`; `msgIdMap`; `attIdMap`; `seen*`; `plannedSettings`; `missingExtensions`; `ctx.report`. 
+- **`mergeDuplicateCharacter`**. 
+- **`studioSessionIds`, `assistantSessionIds`.** 
+
+### `server/http.js`
+- **`localBase`, `remoteIp`, `listenInfo`, `reachableAddresses`.** 
+- **`localClient`**: own API; `fetch`. 
+- **`peerClient({address, deviceId, secret})`**: `http://`; `signHeaders`; **`request`**; **`json`**; **`download`**. 
+- **`download`**: `GET/POST`; `json`; `Content-Length`; `Accept-Encoding`; `signal` + `timeout`; `node:http`; `pipeline`; `createGunzip`; non-2xx; `.status`; atomic `tmp`; `rename`; `unlink`; `mkdir`. 
+- **`withTimeout`**: `AbortSignal.any` + `AbortSignal.timeout`. 
+- `pipeline` uses `node:stream/promises`. `node:zlib`. 
+
+### `server/index.js`
+- `signed`. **`/peer/manifest`**; **`/peer/db-snapshot`** (`selection`, scrub opts; `Vary`; optional gzip; `Content-Length` raw; stream; cleanup); **`/peer/files-manifest`**; **`/peer/file/:kind`** (`resolveMediaFile`, `fs`, `Readable`); pairing; pull/upload; status. 
+
+### `server/crypto.js`
+- `canon`, `sha256`, `hmac`, `safeEqual`, `signHeaders`, X25519 `keyPair`/`deriveSecret`, `shortCode`. 
+
+### `server/discovery.js`, `store.js`, `client/`
+- UDP discovery; pairing; persisted paired devices; UI; no external services. 
+
+---
+
+## 5. What is processed (not just transferred)
+
+**On both sides, every sync** (`planSize===0` or not):
+- read full **~N-byte SQLite** library (`buildManifestFromDb`); `SELECT`s; `json_extract`; sorts; `GROUP_CONCAT`. 
+- read all **chat messages** to compute `baseDigest`/`portableDigest`/`rowsDigest` (unless `digestCache` hit `updated_at|message_count|attSig`). 
+- read **worlds + world_entries + world_sources**; `x_*`; `settings`; `app_store`; `char_aliases`; `provider_links`; studio/assistant. 
+- compute `sha256` + `canon`. 
+- scan disk **media** `buildFileManifest`; `stat`. 
+- local `saveDigestCache`. 
+
+**Source if `planSize>0`** (in addition):
+- full `VACUUM INTO` → **read ~N source + write ~N temp**. 
+- scan temp; scrub; `DELETE` pruned; `VACUUM` re-compact; temp disk. 
+- `fs.createReadStream` + gzip + send. 
+- `buildFileManifest`. 
+
+**Target if `planSize>0`**:
+- read temp snapshot; `ATTACH`; scan remote for matching (`personas`, `presets`, `char_aliases`, `x_*`, etc.); `SELECT 1` local conflict checks. 
+- apply changes in one tx; `INSERT/ON CONFLICT/REPLACE`; `DELETE`; `moveBlocker`; `remapAssistantIds`. 
+- `PRAGMA integrity` not explicitly; FTS triggers fire on writes; tries `card_tokens_fts` rebuild (no-op/caught if table absent). **No full `characters_fts`/`world_entries_fts`/`chat_messages_fts` rebuild by sync.** `search_terms_pending` is trigger-populated; `scheduleFtsMerge` not called here. 
+- `ctx.report`. 
+- stat local media; download stream; atomic rename; `unlink`/`rename`. 
+
+**`mergeSnapshotIntoDb` copies some unchanged always-whole tables again**, even when plan empty for them. 
+
+**I/O:** SQLite page cache reduces actual disk; but `VACUUM INTO` + `VACUUM` writes temp; target writes changed + always-whole; media reads/writes. No `fsync` counts modeled. 
+
+---
+
+## 6. What is compared
+
+Compared on **source vs target manifests**, not raw DB bytes. **Only enabled dataset kinds.** 
+
+**Nothing raw card/message/world text on the wire in manifest.** `sha256`. `pdv` for portable digest version. `digest` for overall. 
+
+### Per kind
+- **Character:** `id/sourceId`, name, `card` digest (content hash + avatar etag), `meta` (tags,fav,update_locked,worlds), `updatedAt`, `charAliases`, `providerLinks`, media count/sig/keys, studio (`studioSessions`,`studioDigest`,`studioUpdatedAt`, profile, `prefer-newer`), `versionKeys`, `ext` (`table`,`digest`,`updatedAt`, only tables both list). 
+- **Chat:** id,charId,name, `updatedAt`, `message_count`, `chat_metadata`,`draft`, pinned persona/preset **by name** + `pdv`, `baseDigest`, `portableDigest`, attachment sig, `asstDigest`,`asstSessions`, `digest`. `base` vs `asst`. 
+- **World/lorebook:** name, `updatedAt`, digest(`data`+entries+world_sources); **`globalWorlds` name+pos**. 
+- **Persona:** id,name,`digest`,`updatedAt`,`baseDigest`,`extDigest`/`extUpdatedAt`, worlds; `name` matching. 
+- **Preset:** id,name,`digest`,`updatedAt`. 
+- **Playlist:** id,name,`digest`,`updatedAt`,`members`. 
+- **Background:** id,name,file,`digest`,`updatedAt`,`contentHash`; **`backgroundBindings` scope/owner+file+presentation+updatedAt**. 
+- **Settings/appStore:** key+digest+`updatedAt`; `enabledExtensions`; profile id; allowlists. 
+- **Connections:** `llm_profiles`; profile resolution. 
+- **unboundStudio**; **aliases**; **`x_*` `ext`**. 
+
+### `planSize` (==`totalChanges`)
+`characters create/update/delete + unboundStudio put/delete`, `chats create/update/delete`, `worlds put/delete + globalWorlds`, `personas`, `presets`, `playlists`, `backgrounds + bindings`, `settings put + appStore put`, `connections`, **not `kept`**. **`planSize===0` skips DB snapshot+merge.** Not counted: media-only re-downloads outside plan, always-whole re-application, `setImmediate`, etc. 
+
+### Selection table (`planSelection`)
+`characters` (source ids; `sourceId ?? id`), `chats` (source ids + created chars’ chats from source), `worlds` (names), `personas`, `presets`, `playlists`, `backgrounds`, `unboundStudio`, `connections`, `settings`, `appStore`. **Deletes contribute no source rows.** **No per-table selection for always-unpruned tables.** 
+
+---
+
+## 7. What is transferred over network
+
+All under `/api/ext/lan-sync`. **Nothing internet.** 
+
+**Discovery:** `POST`-less UDP ~every 10 s; no library. 
+
+**Pairing:** requests + public keys + addresses; secret not transmitted (derived). 
+
+**Pull request:** `POST /peer/manifest` (`datasets`,`includeSecrets`). 
+
+**Manifest response:** compact listing; **source→target only**. Target not sent. **No raw payloads.** 
+
+**Snapshot:** `POST /peer/db-snapshot` request (`datasets`,`includeConnections`,`includeSecrets`,`selection`). Response `application/x-sqlite3`, **`VACUUM` + `VACUUM INTO`, scrubbed, pruned, `VACUUM`**. **Optional `Content-Encoding: gzip`**. `Content-Length` only raw. **Streamed; not in memory; no ~2GB.** `planSize===0` none. Older peer no `selection` whole scrubbed. 
+
+**Media list:** `POST /peer/files-manifest`. `GET /peer/file/<kind>?path=`. Only `need`. `kind==='avatars'` + `kind==='personas'` `need=true`. `st.size !== rf.size`. **Streamed; not in memory; atomic.** No media compression. 
+
+**No target→source content.** Upload asks source to pull. 
+
+**Network ≠ processing.** A sync can read/write ~2×N locally + ~N temp while sending ~small. 
+
+**Not `target` manifest to source.** Not row-level diff. 
+
+---
+
+## 8. Snapshot trimming details (`pruneSnapshot`)
+
+After `VACUUM INTO`, scrub, then prune + `VACUUM`. **Only listed tables pruned; everything else remains whole.** 
+
+**Scrub always:** `changes`; `x_lan_sync_*`; `llm_profiles` unless `includeConnections`; non-allowlisted `settings`; `app_store`; secrets unless opt-in; `activeChatId`/`mobile*`/`ext:lan-sync:*`; keep `activePersonaId`/`activePresetId`. 
+
+**Pruned when `selection`:**
+`worlds`, `world_entries`, `characters`, `char_tags`, `char_worlds`, `provider_links`, `media`, `versions`, `preset_blocks`, `playlists`, `playlist_chars`, `chats`, `chat_messages`, `chat_worlds`, `assistant_sessions`, `studio_sessions`, `attachments`, `message_attachments`, `llm_profiles` if connections. **`notIn` keeps NULL. `cell` accepts only string/number.** 
+
+**Studio order:** `studio_sessions` before `attachments`. **Attachments** keep selected chats/studio; `message_attachments` only existing messages. 
+
+**Not pruned by `selection` (still scrubbed where applicable):** `personas`, `presets`, `tags`, `persona_worlds`, `world_sources`, `char_aliases`, `global_worlds`, `backgrounds`, `background_bindings`, **all `x_*` (except `x_lan_sync_*` data emptied)**. `settings` is not selection-pruned but **allowlisted**; `app_store` is not selection-pruned but **allowlisted**. 
+
+**Not explicitly pruned (subtle):** SQLite `sqlite_sequence`, `version_seq`, `search_terms`, `search_terms_pending`, `characters_fts_source`, other app tables not listed. Full `VACUUM INTO` copies; `VACUUM` keeps. **FTS shadow tables are not directly pruned; trigger-maintained FTS tables may shrink indirectly when pruned source rows fire `AFTER DELETE` triggers**, but `search_terms` isn’t necessarily cleaned. Target doesn’t read remote FTS, but **network carries whatever remains**. **`x_*` always shipped.** `VACUUM` removes **free pages**, not unneeded tables. 
+
+**FKs off** in snapshot prune + merge; pruned FKs can dangle; merge tolerates. 
+
+---
+
+## 9. Media & `peer.download`
+
+**`peer.download`** (used for DB snapshot + media):
+- `node:http`, `pipeline`, atomic `tmp`, `mkdir`, `rename`, `unlink`. 
+- `method`,`json`,`Content-Length`,`timeout`,`signal`,`compress`. 
+- `Content-Encoding` gzip → `createGunzip`. 
+- rejects non-2xx + parsed `error`. 
+- no `arrayBuffer`. 
+
+**Media:** `/peer/file` `GET`, `resolveMediaFile` (traversal safe; `ext` allowlist; no `seeded-prompts`/dot/lan-sync), `kind`, `relPath` remap aliases; `need` size; `eachLimited(4)`; 120s; `errors`. 
+
+**Not** `#7b`: persona avatars + `kind==='avatars'` re-download; no reliable file-hash check for every kind. 
+
+---
+
+## 10. Findings / limits (honest)
+
+- **Not `wildly faster` guaranteed.** Full scan + digest + `VACUUM INTO` + `VACUUM` + local writes remain; FTS triggers; always-unpruned tables + `x_*` + FTS shadow; media rechecks; no-op still manifest + media. **Network reduced; total work not.** 
+- **No `#2`.** Source full `VACUUM INTO` + `VACUUM`. 
+- **No `#4`.** Changed chat = `syncChatFull` **wipe+reinsert all messages**; changed world = replace entries; changed card = full card; `global_worlds` rebuilt; `background_bindings` `INSERT OR REPLACE`. 
+- **No `#1`.** No persistent last-sync; no reliable “nothing can have changed”; full scan. 
+- **No `#3`.** Unpruned tables + `x_*`. 
+- **No `#6` actual full rebuild** (`card_tokens_fts` no-op). FTS triggers. But `search_terms` pending; app `scheduleFtsMerge` not called. 
+- **No `#7b`.** 
+- **`prefer-newer` not perfect for `x_*`;** `ext` `updatedAt`. 
+- **`x_*` surrogate-id churn** if pk not natural; current matched tables use char-id pk; `x_*` shipped whole. 
+- **`evolutia` needed** for those tests; must be sibling. 
+- **Node >=22.15** for app/test; `better-sqlite3` ABI. 
+- **Disk temp** `os.tmpdir()` + target; `VACUUM`. 
+- **Plain HTTP + HMAC.** signed not encrypted. 
+- **Not atomic across DB + media**; DB tx, then files; partial temp safe, not whole-sync rollback. 
+- **No backup/undo.** Mirror deletes; **Check** first. 
+- **No concurrency fencing** beyond SQLite tx + snapshot. 
+
+---
+
+## 11. Representative IO / time estimates
+
+**Assumptions:** current code; plain SQLite; no app-level concurrent writes; no page-cache guarantee; no benchmark. **Rough order-of-magnitude**, not promises. 
+
+### Terms
+- `N` = source DB bytes. `M` = media bytes. `C` = changed-row bytes. `U` = bytes remaining in tables not explicitly pruned (app tables, `x_*`, FTS shadows, `version_seq`, `search_terms`, etc.). `A` = always-whole core bytes. `S` = allowlisted `settings`/`app_store`. `G` = gzip ratio. `k` = number of changed items. `L` = LAN bytes/s. `D` = disk bytes/s. `R` = manifest + selection overhead. `T` = app trigger cost. 
+
+**Full scan** ~read `N`. **Digest** ~`N`. **`VACUUM INTO`** ~read `N` + write `N`. **Prune scan + `VACUUM`** ~read/write `(snapshot_payload)`. **Target merge** ~read payload + write `C` + write always-whole + `T`. **No-op** ~read `2N`, no `VACUUM`. **Media** ~stat all + `M_fetch`. 
+
+**Rough total local disk**:
+- `planSize===0`: ~`2N` read; no `N` temp; media stats.
+- `planSize>0`: ~`3N` read + `N` temp write + `payload` read/write + `C/A/U` target write.
+- `first sync`: ~`N` source + `N` temp + `N_payload` + `N` target + FTS; no-op none. 
+
+**Rough network**:
+- `no-op`: `R` + `files-manifest` + `M_recheck`; no DB payload. 
+- `small change`: `R` + `(snapshot_payload)×gzip` + `M_fetch`. 
+- `first sync`: `R` + `(snapshot_payload≈N_cleaned+A+U)×gzip` + `M`. 
+- `compressed` `L` applies to payload; `M` usually not compressed. 
+
+**Rough time** (local + network + `T`; `R/T` floor):
+`t ≈ max(2N/D_read + N/D_write + payload/D + target_write/D, network/L, media/L+media/D, triggers)`. Current no-op drops `payload`; current #5 drops `payload/L→payload/(L×G)`; **not** `N→0` locally. 
+
+### Table
+
+| Scenario | Full local processing | What’s sent (approx) | Rough time shape |
+|---|---|---|---|
+| **No-op, `planSize===0`, `N=2 GB`, no media** | ~read `2N` + digests + manifest; no `VACUUM`; no merge. | `R` + files list; **no DB payload**; no persona re-download if dataset off. | Fast if local; but **not zero**. HDD ~`2N/D`; NVMe lower; no network floor. |
+| **No-op but personas re-download / avatars re-check** | `2N` + `buildFileManifest`. | `R` + `M_persona_avatar` + maybe avatars; no DB. | media floor. |
+| **`N=2 GB`, one-character card edit, later sync, no media bytes changed** | ~`2N` scan; `VACUUM INTO` `+N`; `VACUUM`; `syncMeta=card||meta` reapply char tags/worlds/provider; always-whole + `x_*`; no chat scan avoidance. | `R` + small snapshot `C+A+U` + gzip; **avatar may re-download if card changed**; `files-manifest`. | local `~3N/D` + `payload/D` + `T`; network small. **Not necessarily “wildly” faster on fast local; huge vs old full-DB network.** |
+| **`N=2 GB`, one-chat-message edit in a huge chat** | `2N`; chat digest reads all messages; `VACUUM_INTO N`; `syncChatFull` **wipe+reinsert whole selected chat**; `x_*`; etc. | `R` + `chat + messages + attachments + ...` + `A+U` + gzip. | scales with **selected chat size + N local + U**, not one message. |
+| **`N=2 GB`, `k` small changes** | `2N` + `VACUUM N`; `k` applied + `A+U`. | `R` + `kC + A+U + media`. | `k=1` vs `k=many` mostly `C` + `U`. |
+| **Chat-heavy `N=2 GB` (huge `chat_messages`, huge `chat_messages_fts`)** | message digest; `VACUUM`; no explicit FTS rebuild; trigger-maintained FTS may shrink indirectly. | `A+U`; `x_*`; FTS shadows sent if remaining; `search_terms` not guaranteed clean. | `U` can dominate; target still reads `2N`. |
+| **Extension-heavy `N`, huge `x_*` / app_store** | `x_*` read + digest; `x_*` not pruned; `app_store` allowlisted. | `x_*` + `app_store` + `A`; gzip; `ext` can plan. | **C2 limited.** |
+| **First sync `N=2 GB`, empty target, no media** | `2N` + `VACUUM N` + `N` target + FTS triggers. | `R` + `~N_cleaned+A+U` + gzip. | LAN `~payload/L`; local `~3N/D+N_target/D+T`; **no ~2GB Buffer**. |
+| **First sync `N=2 GB` + `M=10 GB` media** | `N + M` source read; DB `VACUUM`; target DB + `M`. | `payload + M`. | **media dominates**; streamed; `eachLimited(4)`; no memory spike. |
+| **Small DB `N=5 MB`, huge `M=2 GB` media** | DB trivial; `buildFileManifest`. | DB small + `M_fetch`. | media/L + disk; no DB issue. |
+| **Large always-whole small-table `A`, small `N_core`** | scan `A`. | `A` always + `C`. | `A`. |
+
+### Concrete order-of-magnitude examples
+
+Assume no cache, no app writes, no evolutia extras, no `x_*`, raw `Content-Length`. 
+
+- **NVMe ~1 GB/s, LAN 1 GbE ~100 MB/s, `N=2 GB`, `C=10 KB`, `payload=50 KB`:** no-op ~**2 s local + ε**; one-char **VACUUM ~3 s + scan + network <0.1 s**; old full-DB network would add ~20 s @100 MB/s; no full-DB `Buffer`. First sync ~**3 s local + ~20 s network + media + `T`**. Rough. 
+- **SSD ~500 MB/s, LAN 100 Mbps ~12.5 MB/s, `N=2 GB`, small payload:** no-op ~**4 s**; one-char ~**6 s + <0.1 s**; old full DB ~**+160 s**; first sync ~**12 s + ~160 s + media**. 
+- **HDD ~100 MB/s, LAN 100 Mbps, `N=2 GB`:** no-op ~**40 s**; one-char ~**60 s** +; first sync ~**60 s + ~160 s + media**; `VACUUM` write adds. 
+- **2 GB in one giant chat, one edit:** still `2N` scan + `VACUUM N` + whole chat resend + `U`; not one message. 
+- **2 GB mostly extension `x_*`/FTS/app_store:** `U` large; `x_*` shipped; `app_store` allowlisted; FTS shadows sent if remaining; #3 would be needed. 
+
+---
+
+## 12. Implementation status & tests
+
+**Current:** #7a + #5 + shared cleanup done. **#2 skipped**; no #1/#3/#4/#6. `node --check`. **54/54** on Node **v22.23.5**, `SIGMA_DIR=...\ProjectSigma`, `evolutia` sibling. 
+
+```bash
+node --check server/*.js
+node --test test/plan.test.mjs test/http.test.mjs test/merge-opt-in.test.mjs
+node --test test/two-devices.test.mjs
+```
+
+Project Σ Node >=22.15; `better-sqlite3`. 
+
+**README.md** summarizes; this file is detail. 

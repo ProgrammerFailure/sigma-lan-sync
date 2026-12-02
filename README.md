@@ -60,7 +60,7 @@ If a sync leaves you with the same character twice, open that character's menu a
 **Writes:**
 - Whatever a sync brings in, straight into Σ's database and media folders. **Mirror** also deletes things on this device. A sync can't be undone, so try **Check** first.
 - A few files in its own data folder: this device's id, the paired devices and their keys, and the Auto Sync settings. **Unpair** removes a device.
-- A temporary copy of the database while a sync runs, deleted when it finishes.
+- A temporary copy of the database while a sync runs, deleted when it finishes. It is trimmed of device-only data and of rows the sync won't read, re-compacted, and (for outgoing transfers) gzip-compressed on the wire; a partial download is never left behind.
 
 **Reads:** your library, to send it to a paired device, and its own settings.
 
@@ -70,7 +70,7 @@ Turning it off stops discovery and syncing. It does not undo syncs that already 
 
 - **Pairing:** the QR code (or the nearby message) carries the device's addresses and its X25519 public key. The two devices work out a shared secret from each other's keys, so the secret itself never crosses the network. The six digits come from both keys: a device sitting in between would show different digits.
 - **Every request after that is signed** with the secret (HMAC-SHA256 over method, path, time and body). A paired device can only read. "Upload" asks the other side to download.
-- **Copying:** the sending device takes a snapshot of its database (`VACUUM INTO`), leaving out device-only state (the change log, LAN Sync's own data, and connections or secrets unless you ticked them). The receiving device merges the ticked tables in one SQLite transaction, then fetches any new or changed pictures and attachments.
+- **Copying:** the sending device takes a snapshot of its database (`VACUUM INTO`), leaving out device-only state (the change log, LAN Sync's own data, and connections or secrets unless you ticked them). It then trims the snapshot to the rows the computed plan will read, re-compacts it, streams it (optionally gzip-compressed; streamed straight to disk, not held in memory, no ~2 GB limit), and the receiving device merges the ticked tables in one SQLite transaction, then fetches any new or changed pictures and attachments by streaming them to disk atomically. If nothing changed, no snapshot is sent or merged.
 
 ## Limits
 
@@ -84,6 +84,8 @@ GPL-3.0, see [LICENSE](LICENSE). Bundled: [qrcode-generator](https://github.com/
 ## Tests
 
 ```bash
-node --test test/plan.test.mjs test/http.test.mjs
-node --test test/two-devices.test.mjs   # boots two real Σ servers; set SIGMA_DIR to your Σ checkout
+node --test test/plan.test.mjs test/http.test.mjs test/merge-opt-in.test.mjs
+node --test test/two-devices.test.mjs   # boots two real Σ servers; Node >= 22.15, set SIGMA_DIR to your Σ checkout (with an `evolutia` sibling for the full suite)
 ```
+
+**Details:** see [DETAILS.md](DETAILS.md) for a high-level and function-level description, what a pull processes/compares/sends, measured-vs-estimated notes, and IO/time estimates for different library sizes.

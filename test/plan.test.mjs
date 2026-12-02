@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makePlan, alignSource, planCounts } from '../server/plan.js';
+import { makePlan, alignSource, planCounts, planSize, planSelection } from '../server/plan.js';
 import { isAllowedSettingKey, isAllowedAppStoreKey } from '../server/manifest.js';
 import { buildPairLink, parsePairLink } from '../client/pair-link.js';
 
@@ -268,4 +268,132 @@ test('a device-local document an older device still sends is not planned', () =>
     const lib = (digest) => ({ characters: [], chats: [], worlds: [], settings: [], appStore: [{ key: 'search-index-upkeep', digest, updatedAt: 1 }, { key: 'assistant-prompts', digest, updatedAt: 1 }] });
     const plan = makePlan(lib('a'), lib('b'), { datasets: ['settings'], mode: 'incremental', overwrite: 'exact' });
     assert.deepEqual(plan.appStore.put, ['assistant-prompts']);
+});
+
+const everything = ['characters', 'chats', 'lorebooks', 'personas', 'presets', 'playlists', 'backgrounds', 'settings', 'connections'];
+
+test('a change to the active lorebooks or their order is a change, and only mirror removes target-only ones', () => {
+    const lib = (gw) => ({ characters: [], chats: [], worlds: [{ name: 'W', digest: 'w' }], globalWorlds: gw });
+    const reordered = makePlan(lib([{ name: 'W', pos: 1 }]), lib([{ name: 'W', pos: 0 }]), { datasets: all, mode: 'incremental', overwrite: 'exact' });
+    assert.equal(reordered.globalWorlds.put, true);
+    assert.equal(planCounts(reordered).lorebooksChanged, 1);
+
+    const same = makePlan(lib([{ name: 'W', pos: 0 }]), lib([{ name: 'W', pos: 0 }]), { datasets: all, mode: 'incremental', overwrite: 'exact' });
+    assert.equal(same.globalWorlds.put, false);
+
+    // a world this device activated that the source does not: incremental never removes it, mirror does
+    const source = lib([]);
+    const target = lib([{ name: 'W', pos: 0 }]);
+    assert.equal(makePlan(source, target, { datasets: all, mode: 'incremental', overwrite: 'exact' }).globalWorlds.put, false);
+    assert.equal(makePlan(source, target, { datasets: all, mode: 'mirror', overwrite: 'exact' }).globalWorlds.put, true);
+});
+
+test('a background binding is compared by scope, owner and wallpaper file, and a character alias makes the owner match', () => {
+    const bind = (o = {}) => ({
+        scope: 'character', charId: 's1', chatId: null, file: 'one.png',
+        fit: 'cover', opacity: 1, blur: 0, brightness: 1, saturate: 1, renderWidth: null, updatedAt: 1, ...o,
+    });
+    const lib = (characters, backgroundBindings) => ({
+        characters, chats: [], worlds: [], backgrounds: [], backgroundBindings,
+    });
+    const source = { characters: [char('s1', { card: 'same', meta: 'same' })], chats: [], worlds: [], backgrounds: [], backgroundBindings: [bind()] };
+    const target = { characters: [char('t1', { card: 'same', meta: 'same' })], chats: [], worlds: [], backgrounds: [], backgroundBindings: [bind({ charId: 't1' })] };
+    const { source: aligned } = alignSource(source, target, { s1: 't1' });
+    assert.deepEqual(aligned.backgroundBindings[0].charId, 't1');
+
+    const same = makePlan(aligned, target, { datasets: everything, mode: 'incremental', overwrite: 'exact' });
+    assert.equal(same.backgrounds.bindings, false, 'the aliased owner is the same binding');
+    assert.equal(planSize(same), 0);
+
+    const changed = makePlan(aligned, lib([char('s1', { card: 'same' })], [bind({ file: 'two.png' })]), { datasets: everything, mode: 'incremental', overwrite: 'exact' });
+    assert.equal(changed.backgrounds.bindings, true);
+    assert.equal(planCounts(changed).backgroundsChanged, 1);
+
+    const extra = makePlan(lib([], []), lib([], [bind({ charId: 't1' })]), { datasets: everything, mode: 'mirror', overwrite: 'exact' });
+    assert.equal(extra.backgrounds.bindings, true, 'mirror removes the binding the source lacks');
+    const extraInc = makePlan(lib([], []), lib([], [bind({ charId: 't1' })]), { datasets: everything, mode: 'incremental', overwrite: 'exact' });
+    assert.equal(extraInc.backgrounds.bindings, false);
+});
+
+test('a character-linked extension row plans its character, but a table only one device enables is never compared', () => {
+    const ext = (digest, updatedAt = 1) => [{ table: 'x_evolutia_cards', digest, updatedAt }];
+    const lib = (a, b) => ({ characters: [char('a', { ext: a }), char('b', { ext: b })], chats: [], worlds: [] });
+    const plan = makePlan(lib(ext('one'), ext('source-only')), lib(ext('two'), undefined), { datasets: all, mode: 'incremental', overwrite: 'exact' });
+    assert.deepEqual(plan.characters.update, [{ id: 'a', sourceId: 'a', card: false, meta: false, media: false, ext: true }]);
+
+    const same = makePlan(lib(ext('one'), undefined), lib(ext('one'), undefined), { datasets: all, mode: 'incremental', overwrite: 'exact' });
+    assert.equal(planSize(same), 0);
+
+    // prefer-newer: the target's own extension row is newer, so it is kept
+    const newer = makePlan(lib(ext('one', 5)), lib(ext('two', 9)), { datasets: all, mode: 'incremental', overwrite: 'prefer-newer' });
+    assert.equal(newer.characters.update.length, 0);
+    assert.equal(newer.kept, 1);
+});
+
+test('the selection names the source rows a plan will read, and never the ones it deletes', () => {
+    const source = { characters: [char('a'), char('b')], chats: [chat('src-1', 'a', 'Chat 1', { digest: 'new' })], worlds: [] };
+    const target = {
+        characters: [char('a'), char('b')],
+        chats: [chat('tgt-9', 'a', 'Chat 1', { digest: 'old' }), chat('tgt-del', 'b', 'Gone')],
+        worlds: [{ name: 'Old', digest: 'o' }],
+    };
+    const plan = makePlan(source, target, { datasets: everything, mode: 'mirror', overwrite: 'exact' });
+    const selection = planSelection(plan);
+    assert.deepEqual(selection.chats, ['src-1'], 'the source chat id, not the id it lands under');
+    assert.deepEqual(selection.worlds, [], 'a deleted lorebook contributes no row to carry');
+    assert.deepEqual(selection.characters, [], 'equal cards plan no character rows');
+});
+
+test('a created character brings the chats the merge will copy under it', () => {
+    const source = { characters: [char('a')], chats: [chat('c1', 'a', 'One'), chat('c2', 'a', 'Two')], worlds: [] };
+    const target = { characters: [], chats: [], worlds: [] };
+    const plan = makePlan(source, target, { datasets: everything, mode: 'incremental', overwrite: 'exact' });
+    assert.deepEqual(plan.characters.create, ['a']);
+    assert.deepEqual(plan.chats.create, [], 'its chats ride the character');
+    assert.deepEqual(planSelection(plan, source).chats, ['c1', 'c2']);
+    assert.deepEqual(planSelection(plan).chats, [], 'the source manifest is what names them');
+});
+
+test('the selection of an aliased character is its source id, so the snapshot carries the row it can read', () => {
+    const source = { characters: [char('s1', { card: 'v2', meta: 'same' })], chats: [], worlds: [] };
+    const target = { characters: [char('t1', { card: 'v1', meta: 'same' })], chats: [], worlds: [] };
+    const { source: aligned } = alignSource(source, target, { s1: 't1' });
+    const plan = makePlan(aligned, target, { datasets: everything, mode: 'incremental', overwrite: 'exact' });
+    assert.deepEqual(plan.characters.update, [{ id: 't1', sourceId: 's1', card: true, meta: false, media: false }]);
+    assert.deepEqual(planSelection(plan).characters, ['s1']);
+});
+
+test('an unchanged library selects nothing at all', () => {
+    const lib = {
+        characters: [char('a')],
+        chats: [chat('x', 'a', 'Chat 1')],
+        worlds: [{ name: 'W', digest: 'w' }],
+        personas: [{ id: 'p', name: 'P', digest: 'p', updatedAt: 1 }],
+        presets: [{ id: 'pr', name: 'Pr', digest: 'pr', updatedAt: 1 }],
+        playlists: [{ id: 'pl', name: 'Pl', digest: 'pl', updatedAt: 1, members: ['a'] }],
+        backgrounds: [{ id: 'bg', name: 'Bg', file: 'f.png', digest: 'bg', updatedAt: 1, contentHash: 'h' }],
+        settings: [{ key: 'assistantSystemPrompt', digest: 's' }],
+        appStore: [{ key: 'assistant-prompts', digest: 'd', updatedAt: 1 }],
+        connections: [{ id: 'c', name: 'C', digest: 'c', updatedAt: 1 }],
+        unboundStudio: [],
+    };
+    const plan = makePlan(lib, structuredClone(lib), { datasets: everything, mode: 'mirror', overwrite: 'exact' });
+    assert.deepEqual(planSelection(plan), {
+        characters: [], chats: [], worlds: [], personas: [], presets: [], playlists: [],
+        backgrounds: [], unboundStudio: [], connections: [], settings: [], appStore: [],
+    });
+});
+
+test('the selection carries the names and keys of lorebooks and settings, de-duplicated', () => {
+    const source = {
+        characters: [], chats: [], worlds: [{ name: 'W', digest: 'x' }, { name: 'W2', digest: 'y' }],
+        settings: [{ key: 'assistantSystemPrompt', digest: 'new' }, { key: 'allowRichTagline', digest: 'new' }],
+        appStore: [{ key: 'assistant-prompts', digest: 'new', updatedAt: 2 }],
+    };
+    const target = { characters: [], chats: [], worlds: [], settings: [], appStore: [] };
+    const plan = makePlan(source, target, { datasets: everything, mode: 'incremental', overwrite: 'exact' });
+    const selection = planSelection(plan);
+    assert.deepEqual(selection.worlds, ['W', 'W2']);
+    assert.deepEqual(selection.settings, ['assistantSystemPrompt', 'allowRichTagline']);
+    assert.deepEqual(selection.appStore, ['assistant-prompts']);
 });

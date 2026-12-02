@@ -14,7 +14,7 @@ import {
     isAllowedAppStoreKey,
     installedExtensionIds,
 } from './manifest.js';
-import { makePlan, planCounts, planSize, alignSource } from './plan.js';
+import { makePlan, planCounts, planSize, planSelection, alignSource } from './plan.js';
 import { sha256 } from './crypto.js';
 
 const enc = encodeURIComponent;
@@ -24,12 +24,13 @@ const datasetsOf = (o) => DATASETS.filter(d => o[d] !== false);
 /**
  * Create an atomic SQLite snapshot of `db` in a temporary file.
  * Strips `llm_profiles` unless `includeConnections` is true, strips non-allowlisted `settings` (and secrets
- * unless `includeSecrets` is true), and always strips `changes` and `x_lan_sync_*`.
+ * unless `includeSecrets` is true), and always strips `changes` and `x_lan_sync_*`. With a `selection`, keeps
+ * only the rows named per table, so a pull carries what its plan will read instead of the whole library.
  * @param {import('better-sqlite3').Database} db
- * @param {{includeConnections?: boolean, includeSecrets?: boolean}} [opts]
+ * @param {{includeConnections?: boolean, includeSecrets?: boolean, selection?: object}} [opts]
  * @returns {string} Path to temporary `.db` file (caller must unlink)
  */
-export function createDbSnapshot(db, { includeConnections = false, includeSecrets = false } = {}) {
+export function createDbSnapshot(db, { includeConnections = false, includeSecrets = false, selection = null } = {}) {
     const tmpFile = path.join(os.tmpdir(), `sigma-lan-sync-snap-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
     db.prepare('VACUUM INTO ?').run(tmpFile);
     // Clean up private/transient tables inside the snapshot copy using a temporary ATTACH on the same db handle
@@ -66,11 +67,16 @@ export function createDbSnapshot(db, { includeConnections = false, includeSecret
     } finally {
         try { db.exec(`DETACH DATABASE ${schema}`); } catch { /* ignore */ }
     }
-    // Belt and braces: open the detached snapshot and VACUUM it so the file is rebuilt without free pages
+    // Belt and braces: open the detached snapshot, cut it to the selection, then VACUUM it so the file is
+    // rebuilt without free pages (and without the rows that were never sent)
     const Database = db.constructor;
     if (typeof Database === 'function') {
         const snapDb = new Database(tmpFile);
         try {
+            // a selected chat whose character is not selected must survive deleting the other characters
+            snapDb.pragma('foreign_keys = OFF');
+            snapDb.pragma('secure_delete = OFF');
+            if (selection) pruneSnapshot(snapDb, selection, { includeConnections });
             snapDb.pragma('secure_delete = ON');
             snapDb.exec('VACUUM');
         } finally {
@@ -79,6 +85,62 @@ export function createDbSnapshot(db, { includeConnections = false, includeSecret
     }
     return tmpFile;
 }
+
+/**
+ * Cut a snapshot down to the rows a pull's plan named, per table. Small tables the merge reads whole — settings,
+ * app_store, personas for name matching, char_aliases, world_sources, global_worlds, background bindings and
+ * extension tables — are left alone. Foreign keys are off, so trimming one table never cascades into another
+ * dataset's rows.
+ */
+function pruneSnapshot(snapDb, selection, { includeConnections = false } = {}) {
+    const cell = (name, values) => {
+        snapDb.exec(`CREATE TEMP TABLE IF NOT EXISTS "${name}" (v)`);
+        snapDb.exec(`DELETE FROM temp."${name}"`);
+        const ins = snapDb.prepare(`INSERT INTO temp."${name}" (v) VALUES (?)`);
+        // a paired device sends the ids; anything else is ignored rather than handed to SQLite
+        for (const v of Array.isArray(values) ? values : []) {
+            if (typeof v === 'string' || typeof v === 'number') ins.run(v);
+        }
+    };
+    cell('sel_characters', selection.characters);
+    cell('sel_chats', selection.chats);
+    cell('sel_worlds', selection.worlds);
+    cell('sel_presets', selection.presets);
+    cell('sel_playlists', selection.playlists);
+    cell('sel_unbound', selection.unboundStudio);
+    cell('sel_connections', selection.connections);
+
+    const run = (sql) => { try { snapDb.exec(sql); } catch { /* table absent in an older library */ } };
+    const notIn = (col, table) => `(${col} IS NULL OR ${col} NOT IN (SELECT v FROM temp."${table}"))`;
+
+    run(`DELETE FROM worlds WHERE ${notIn('name', 'sel_worlds')}`);
+    run(`DELETE FROM world_entries WHERE ${notIn('world_name', 'sel_worlds')}`);
+    run(`DELETE FROM characters WHERE ${notIn('id', 'sel_characters')}`);
+    run(`DELETE FROM char_tags WHERE ${notIn('char_id', 'sel_characters')}`);
+    run(`DELETE FROM char_worlds WHERE ${notIn('char_id', 'sel_characters')}`);
+    run(`DELETE FROM provider_links WHERE ${notIn('char_id', 'sel_characters')}`);
+    run(`DELETE FROM media WHERE ${notIn('char_id', 'sel_characters')}`);
+    run(`DELETE FROM versions WHERE ${notIn('char_id', 'sel_characters')}`);
+    run(`DELETE FROM preset_blocks WHERE ${notIn('preset_id', 'sel_presets')}`);
+    run(`DELETE FROM playlists WHERE ${notIn('id', 'sel_playlists')}`);
+    run(`DELETE FROM playlist_chars WHERE ${notIn('playlist_id', 'sel_playlists')}`);
+    run(`DELETE FROM chats WHERE ${notIn('id', 'sel_chats')}`);
+    run(`DELETE FROM chat_messages WHERE ${notIn('chat_id', 'sel_chats')}`);
+    run(`DELETE FROM chat_worlds WHERE ${notIn('chat_id', 'sel_chats')}`);
+    run(`DELETE FROM assistant_sessions WHERE ${notIn('chat_id', 'sel_chats')}`);
+    run(`DELETE FROM studio_sessions WHERE char_id IS NULL AND id NOT IN (SELECT v FROM temp."sel_unbound")`);
+    run(`DELETE FROM studio_sessions WHERE char_id IS NOT NULL AND char_id NOT IN (SELECT v FROM temp."sel_characters")`);
+    run(`DELETE FROM attachments WHERE chat_id IS NULL AND studio_id IS NULL`);
+    run(`DELETE FROM attachments WHERE chat_id IS NULL AND studio_id IS NOT NULL
+        AND studio_id NOT IN (SELECT id FROM studio_sessions)`);
+    run(`DELETE FROM attachments WHERE chat_id IS NOT NULL AND chat_id NOT IN (SELECT v FROM temp."sel_chats")
+        AND (studio_id IS NULL OR studio_id NOT IN (SELECT id FROM studio_sessions))`);
+    run(`DELETE FROM message_attachments WHERE message_id IS NULL OR message_id NOT IN (SELECT id FROM chat_messages)`);
+    if (includeConnections) {
+        run(`DELETE FROM llm_profiles WHERE id IS NULL OR id NOT IN (SELECT v FROM temp."sel_connections")`);
+    }
+}
+
 
 /**
  * Resolve a physical file path inside `paths` for `{ kind, relPath }` safely (prevents path traversal).
@@ -111,6 +173,15 @@ export function resolveMediaFile(paths, kind, relPath, allowedExtIds = null) {
     return full;
 }
 
+/** Every studio-session id the source manifest names (char-linked and unbound). */
+const studioSessionIds = (source) => [
+    ...(source.characters || []).flatMap(c => (c.studioSessions || []).map(s => s.id)),
+    ...(source.unboundStudio || []).map(s => s.id),
+];
+
+/** Every assistant-session id the source manifest names. */
+const assistantSessionIds = (source) => (source.chats || []).flatMap(c => (c.asstSessions || []).map(a => a.id));
+
 /**
  * Pull from a paired device directly into this library's SQLite database (`db`) and disk folders (`paths`).
  */
@@ -139,42 +210,57 @@ export async function runPull({ db, paths, ctx, peer, store, options, aliases = 
     const totalChanges = planSize(plan);
     const errors = [];
 
-    // Download the remote SQLite snapshot and merge all selected datasets inside one transaction
-    note('Downloading database snapshot', 0, Math.max(1, totalChanges));
-    const snapRes = await peer.request('/peer/db-snapshot', {
-        method: 'POST',
-        json: { datasets, includeConnections: datasets.includes('connections'), includeSecrets },
-        signal,
-        timeout: 0,
-    });
-    const snapBytes = Buffer.from(await snapRes.arrayBuffer());
-    const tmpSnap = path.join(os.tmpdir(), `sigma-lan-sync-in-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
-    fs.writeFileSync(tmpSnap, snapBytes);
-
     let filesToDelete = [];
     let filesToRename = [];
     let personaAdopted = new Map();
     let missingExtensions = previewMissingExts;
-    try {
-        note('Applying database changes', 0, Math.max(1, totalChanges));
-        const mergeOut = mergeSnapshotIntoDb({
-            db,
-            paths,
-            ctx,
-            tmpSnap,
-            plan,
-            datasets,
-            includeSecrets,
-            mode: options.mode,
-            overwrite: options.overwrite,
-            aliases: known,
-        });
-        filesToDelete = mergeOut.filesToDelete;
-        filesToRename = mergeOut.filesToRename || [];
-        personaAdopted = mergeOut.personaAdopted || new Map();
-        if (mergeOut.missingExtensions.length) missingExtensions = mergeOut.missingExtensions;
-    } finally {
-        try { fs.unlinkSync(tmpSnap); } catch { /* ignore */ }
+
+    // Nothing planned means nothing for the merge to copy: skip the snapshot request and the merge entirely.
+    if (totalChanges > 0) {
+        // Download the remote SQLite snapshot and merge all selected datasets inside one transaction
+        note('Downloading database snapshot', 0, Math.max(1, totalChanges));
+        // Written straight to disk: a first sync of a large library is still many gigabytes, and holding it in a
+        // Buffer both doubles the memory and hits the buffer size limit. node:http also waits out a slow VACUUM,
+        // where fetch would give up on the headers after five minutes.
+        const tmpSnap = path.join(os.tmpdir(), `sigma-lan-sync-in-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
+        try {
+            await peer.download('/peer/db-snapshot', {
+                dst: tmpSnap,
+                json: {
+                    datasets,
+                    includeConnections: datasets.includes('connections'),
+                    includeSecrets,
+                    // The rows this pull will read, by their ids on the source. The delta snapshot keeps only these.
+                    selection: planSelection(plan, aligned.source),
+                },
+                signal,
+                // gzip on the wire; inflated back to a plain sqlite file before the merge
+                compress: true,
+            });
+
+            note('Applying database changes', 0, Math.max(1, totalChanges));
+            const mergeOut = mergeSnapshotIntoDb({
+                db,
+                paths,
+                ctx,
+                tmpSnap,
+                plan,
+                datasets,
+                includeSecrets,
+                mode: options.mode,
+                overwrite: options.overwrite,
+                aliases: known,
+                // mirror deletions need every id the source holds, not only the planned rows in the snapshot
+                remoteStudioIds: datasets.includes('characters') ? studioSessionIds(aligned.source) : null,
+                remoteAsstIds: datasets.includes('chats') ? assistantSessionIds(aligned.source) : null,
+            });
+            filesToDelete = mergeOut.filesToDelete;
+            filesToRename = mergeOut.filesToRename || [];
+            personaAdopted = mergeOut.personaAdopted || new Map();
+            if (mergeOut.missingExtensions.length) missingExtensions = mergeOut.missingExtensions;
+        } finally {
+            try { fs.unlinkSync(tmpSnap); } catch { /* ignore */ }
+        }
     }
 
     // A persona that took the source's id in Mirror brings its avatar file along (before any delete of that name)
@@ -239,10 +325,13 @@ export async function runPull({ db, paths, ctx, peer, store, options, aliases = 
         fileDone++;
         note(`Downloading ${item.kind}/${item.localRel}`, fileDone, toFetch.length);
         try {
-            const resp = await peer.request(`/peer/file/${enc(item.kind)}?path=${enc(item.relPath)}`, { signal, timeout: 120_000 });
-            const buf = Buffer.from(await resp.arrayBuffer());
-            fs.mkdirSync(path.dirname(item.dstFull), { recursive: true });
-            fs.writeFileSync(item.dstFull, buf);
+            // streamed straight to disk, atomic temp + rename inside peer.download; no whole-file Buffer
+            await peer.download(`/peer/file/${enc(item.kind)}?path=${enc(item.relPath)}`, {
+                dst: item.dstFull,
+                method: 'GET',
+                signal,
+                timeout: 120_000,
+            });
             // If an avatar changed, clear cached WebP thumbnails so the UI shows the new picture
             if (item.kind === 'avatars' && paths.thumbsDir) {
                 const charId = path.basename(item.localRel, '.png');
@@ -265,7 +354,7 @@ export async function runPull({ db, paths, ctx, peer, store, options, aliases = 
 /**
  * Attach `tmpSnap` as `remote` and merge all selected datasets inside one atomic SQLite transaction.
  */
-function mergeSnapshotIntoDb({ db, paths, ctx, tmpSnap, plan, datasets, includeSecrets = false, mode, overwrite, aliases }) {
+function mergeSnapshotIntoDb({ db, paths, ctx, tmpSnap, plan, datasets, includeSecrets = false, mode, overwrite, aliases, remoteStudioIds = null, remoteAsstIds = null }) {
     const want = new Set(datasets);
     const mirror = mode === 'mirror';
     const preferNewer = overwrite === 'prefer-newer';
@@ -344,13 +433,20 @@ function mergeSnapshotIntoDb({ db, paths, ctx, tmpSnap, plan, datasets, includeS
                         db.prepare('DELETE FROM persona_worlds WHERE world_name = ?').run(name);
                         db.prepare('DELETE FROM worlds WHERE name = ?').run(name);
                     }
-                    db.exec('DELETE FROM global_worlds');
                 }
-                const gws = db.prepare('SELECT * FROM remote.global_worlds ORDER BY pos').all();
-                for (const gw of gws) {
-                    const exists = db.prepare('SELECT 1 FROM worlds WHERE name = ?').get(gw.world_name);
-                    if (exists) {
-                        db.prepare('INSERT OR IGNORE INTO global_worlds (world_name, pos) VALUES (?, ?)').run(gw.world_name, gw.pos);
+                // the active lorebooks: planned as one list, so an unchanged library never rewrites it. Mirror
+                // replaces the list (which drops the ones the source no longer activates)
+                if (plan.globalWorlds?.put) {
+                    if (mirror) db.exec('DELETE FROM global_worlds');
+                    const insGw = db.prepare(`
+                        INSERT INTO global_worlds (world_name, pos) VALUES (?, ?)
+                        ON CONFLICT(world_name) DO UPDATE SET pos = excluded.pos
+                    `);
+                    const gws = db.prepare('SELECT world_name, pos FROM remote.global_worlds ORDER BY pos').all();
+                    for (const gw of gws) {
+                        if (db.prepare('SELECT 1 FROM worlds WHERE name = ?').get(gw.world_name)) {
+                            insGw.run(gw.world_name, gw.pos);
+                        }
                     }
                 }
                 // ── 1b. Lorebook import links (world_sources), keyed by world_name ──
@@ -524,8 +620,10 @@ function mergeSnapshotIntoDb({ db, paths, ctx, tmpSnap, plan, datasets, includeS
                         }
                     }
                     if (mirror) {
+                        // the snapshot only carries the sessions this plan touches; the source manifest names them all
+                        const keep = remoteStudioIds === null ? seenStudioIds : new Set(remoteStudioIds);
                         for (const lss of db.prepare('SELECT id FROM studio_sessions').all()) {
-                            if (!seenStudioIds.has(lss.id)) {
+                            if (!keep.has(lss.id)) {
                                 const attRows = db.prepare('SELECT file FROM attachments WHERE studio_id = ?').all(lss.id);
                                 if (paths?.attachmentsRoot) {
                                     for (const a of attRows) filesToDelete.push(path.join(paths.attachmentsRoot, lss.id, a.file));
@@ -973,8 +1071,10 @@ function mergeSnapshotIntoDb({ db, paths, ctx, tmpSnap, plan, datasets, includeS
                         });
                     }
                     if (mirror) {
+                        // the snapshot only carries the sessions of the chats this plan touches
+                        const keep = remoteAsstIds === null ? seenAsstIds : new Set(remoteAsstIds);
                         for (const las of db.prepare('SELECT id FROM assistant_sessions').all()) {
-                            if (!seenAsstIds.has(las.id)) {
+                            if (!keep.has(las.id)) {
                                 db.prepare('DELETE FROM assistant_sessions WHERE id = ?').run(las.id);
                             }
                         }
@@ -1031,11 +1131,30 @@ function mergeSnapshotIntoDb({ db, paths, ctx, tmpSnap, plan, datasets, includeS
                         db.prepare('DELETE FROM backgrounds WHERE id = ?').run(delId);
                     }
                 }
-                const bindings = db.prepare('SELECT * FROM remote.background_bindings').all();
-                for (const bb of bindings) {
-                    const mappedChar = bb.char_id ? (aliases[bb.char_id] || bb.char_id) : null;
-                    if (db.prepare('SELECT 1 FROM backgrounds WHERE id = ?').get(bb.background_id)) {
-                        insBinding.run({ ...bb, char_id: mappedChar });
+                // The bindings are planned as a portable set (scope + owner, wallpaper by file), so an unchanged
+                // library leaves them alone. Ids differ across devices: map the wallpaper by its file, the
+                // character by its alias, and copy the chat id as it is (chats keep their source id)
+                if (plan.backgrounds.bindings) {
+                    const bgByFile = new Map(
+                        db.prepare('SELECT rb.id, lb.id AS local_id FROM remote.backgrounds rb JOIN backgrounds lb ON lb.file = rb.file').all()
+                            .map(r => [r.id, r.local_id]),
+                    );
+                    const seenBindings = new Set();
+                    for (const bb of db.prepare('SELECT * FROM remote.background_bindings').all()) {
+                        const mappedChar = bb.char_id ? (aliases[bb.char_id] || bb.char_id) : null;
+                        const localBgId = bgByFile.get(bb.background_id);
+                        if (localBgId == null) continue;
+                        if (mappedChar && !db.prepare('SELECT 1 FROM characters WHERE id = ?').get(mappedChar)) continue;
+                        seenBindings.add(`${bb.scope}\u0000${mappedChar || ''}\u0000${bb.chat_id || ''}`);
+                        insBinding.run({ ...bb, char_id: mappedChar, background_id: localBgId });
+                    }
+                    if (mirror) {
+                        for (const lb of db.prepare('SELECT scope, char_id, chat_id FROM background_bindings').all()) {
+                            if (!seenBindings.has(`${lb.scope}\u0000${lb.char_id || ''}\u0000${lb.chat_id || ''}`)) {
+                                db.prepare('DELETE FROM background_bindings WHERE scope = ? AND char_id IS ? AND chat_id IS ?')
+                                    .run(lb.scope, lb.char_id, lb.chat_id);
+                            }
+                        }
                     }
                 }
             }
