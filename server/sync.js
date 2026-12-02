@@ -32,6 +32,20 @@ const datasetsOf = (o) => DATASETS.filter(d => o[d] !== false);
  */
 export function createDbSnapshot(db, { includeConnections = false, includeSecrets = false, selection = null } = {}) {
     const tmpFile = path.join(os.tmpdir(), `sigma-lan-sync-snap-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
+    // #2: when a selection names the rows, build the snapshot in one pass instead of full VACUUM INTO + prune + VACUUM.
+    // Fall back to the atomic VACUUM INTO path for older schemas, in-memory sources, or any filtered-construction error.
+    if (selection && typeof db.constructor === 'function' && db.name && db.name !== ':memory:') {
+        try {
+            return createFilteredDbSnapshot(db, tmpFile, { includeConnections, includeSecrets, selection });
+        } catch {
+            try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+            // fall through to the proven legacy path
+        }
+    }
+    return createLegacyDbSnapshot(db, tmpFile, { includeConnections, includeSecrets, selection });
+}
+
+function createLegacyDbSnapshot(db, tmpFile, { includeConnections = false, includeSecrets = false, selection = null } = {}) {
     db.prepare('VACUUM INTO ?').run(tmpFile);
     // Clean up private/transient tables inside the snapshot copy using a temporary ATTACH on the same db handle
     const schema = `snap_${Math.random().toString(36).slice(2, 10)}`;
@@ -84,6 +98,173 @@ export function createDbSnapshot(db, { includeConnections = false, includeSecret
         }
     }
     return tmpFile;
+}
+
+const sqlIdent = (name) => `"${String(name).replace(/"/g, '""')}"`;
+const isVirtualTableSql = (sql) => /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(sql || '');
+
+/**
+ * #2: build a filtered snapshot without first copying the whole library. Copies schema only, inserts only rows
+ * `pruneSnapshot` would keep, rebuilds trigger-maintained FTS, then creates triggers/indexes. A read transaction
+ * gives a consistent source view; callers still get `createLegacyDbSnapshot` as a fallback. Foreign keys are off.
+ */
+function createFilteredDbSnapshot(db, tmpFile, { includeConnections = false, includeSecrets = false, selection }) {
+    const Database = db.constructor;
+    const snapDb = new Database(tmpFile);
+    let attached = false;
+    let inTx = false;
+    try {
+        snapDb.pragma('foreign_keys = OFF');
+        snapDb.pragma('secure_delete = ON');
+        snapDb.pragma('journal_mode = OFF');
+        snapDb.pragma('synchronous = OFF');
+        snapDb.pragma('temp_store = MEMORY');
+        snapDb.prepare('ATTACH DATABASE ? AS src').run(db.name);
+        attached = true;
+
+        snapDb.exec('BEGIN');
+        inTx = true;
+
+        const schema = snapDb.prepare(`
+            SELECT type, name, tbl_name, sql FROM src.sqlite_master
+            WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+            ORDER BY name
+        `).all();
+        const virtualNames = schema.filter(r => r.type === 'table' && isVirtualTableSql(r.sql)).map(r => r.name);
+        const isShadow = (name) => virtualNames.some(v => name.startsWith(`${v}_`));
+        const ordinary = schema.filter(r => r.type === 'table' && !isVirtualTableSql(r.sql) && !isShadow(r.name)).map(r => r.name);
+        const ordinarySet = new Set(ordinary);
+
+        // ordinary tables first, then views, then virtual tables (which create their own shadow tables)
+        for (const r of schema) if (r.type === 'table' && ordinarySet.has(r.name)) snapDb.exec(r.sql);
+        for (const r of schema) if (r.type === 'view') snapDb.exec(r.sql);
+        for (const r of schema) if (r.type === 'table' && isVirtualTableSql(r.sql)) snapDb.exec(r.sql);
+
+        // selection cells (same validation as pruneSnapshot)
+        const cell = (name, values) => {
+            snapDb.exec(`CREATE TEMP TABLE IF NOT EXISTS ${sqlIdent(name)} (v)`);
+            const ins = snapDb.prepare(`INSERT INTO temp.${sqlIdent(name)} (v) VALUES (?)`);
+            for (const v of Array.isArray(values) ? values : []) {
+                if (typeof v === 'string' || typeof v === 'number') ins.run(v);
+            }
+        };
+        cell('sel_characters', selection.characters);
+        cell('sel_chats', selection.chats);
+        cell('sel_worlds', selection.worlds);
+        cell('sel_presets', selection.presets);
+        cell('sel_playlists', selection.playlists);
+        cell('sel_unbound', selection.unboundStudio);
+        cell('sel_connections', selection.connections);
+
+        // filtered INSERT keeps rows named in `sel_*` (legacy `pruneSnapshot` uses NOT IN for DELETE; this is inverse)
+        const inList = (col, table) => `(${col} IN (SELECT v FROM temp.${sqlIdent(table)}))`;
+        const colsOf = (table) => db.pragma(`table_xinfo(${sqlIdent(table)})`).filter(c => c.hidden === 0).map(c => c.name);
+        const insert = (table, where = '') => {
+            if (!ordinarySet.has(table)) return;
+            const cols = colsOf(table);
+            if (!cols.length) return;
+            const list = cols.map(sqlIdent).join(', ');
+            snapDb.exec(`INSERT INTO main.${sqlIdent(table)} (${list}) SELECT ${list} FROM src.${sqlIdent(table)} ${where}`);
+        };
+
+        const filtered = new Set([
+            'worlds', 'world_entries', 'characters', 'char_tags', 'char_worlds', 'provider_links', 'media', 'versions',
+            'preset_blocks', 'playlists', 'playlist_chars', 'chats', 'chat_messages', 'chat_worlds', 'assistant_sessions',
+            'studio_sessions', 'attachments', 'message_attachments', 'llm_profiles',
+        ]);
+        const special = new Set([
+            ...filtered,
+            'changes', 'settings', 'app_store', 'sqlite_sequence',
+            ...ordinary.filter(t => t.startsWith('x_lan_sync_')),
+            ...virtualNames,
+        ]);
+
+        // rows the merge reads whole / rows not explicitly selected are inserted once; scrub always-on tables
+        for (const table of ordinary) {
+            if (special.has(table)) continue;
+            insert(table);
+        }
+
+        // allowlisted settings
+        if (ordinarySet.has('settings')) {
+            const keepSetting = (key) => key === 'activePersonaId' || key === 'activePresetId'
+                || isAllowedSettingKey(key, { includeConnections, includeSecrets });
+            const rows = snapDb.prepare('SELECT key, value FROM src.settings').all();
+            const ins = snapDb.prepare('INSERT INTO main.settings (key, value) VALUES (?, ?)');
+            for (const r of rows) if (keepSetting(r.key)) ins.run(r.key, r.value);
+        }
+        // allowlisted app_store
+        if (ordinarySet.has('app_store')) {
+            const rows = snapDb.prepare('SELECT key, value, updated_at FROM src.app_store').all();
+            const ins = snapDb.prepare('INSERT INTO main.app_store (key, value, updated_at) VALUES (?, ?, ?)');
+            for (const r of rows) if (isAllowedAppStoreKey(r.key)) ins.run(r.key, r.value, r.updated_at);
+        }
+
+        // ordering matters for filters (worlds -> world_entries, studio_sessions -> attachments, chat_messages -> links)
+        insert('worlds', `WHERE ${inList('name', 'sel_worlds')}`);
+        insert('world_entries', `WHERE ${inList('world_name', 'sel_worlds')}`);
+        insert('characters', `WHERE ${inList('id', 'sel_characters')}`);
+        insert('char_tags', `WHERE ${inList('char_id', 'sel_characters')}`);
+        insert('char_worlds', `WHERE ${inList('char_id', 'sel_characters')}`);
+        insert('provider_links', `WHERE ${inList('char_id', 'sel_characters')}`);
+        insert('media', `WHERE ${inList('char_id', 'sel_characters')}`);
+        insert('versions', `WHERE ${inList('char_id', 'sel_characters')}`);
+        insert('preset_blocks', `WHERE ${inList('preset_id', 'sel_presets')}`);
+        insert('playlists', `WHERE ${inList('id', 'sel_playlists')}`);
+        insert('playlist_chars', `WHERE ${inList('playlist_id', 'sel_playlists')}`);
+        insert('chats', `WHERE ${inList('id', 'sel_chats')}`);
+        insert('chat_messages', `WHERE ${inList('chat_id', 'sel_chats')}`);
+        insert('chat_worlds', `WHERE ${inList('chat_id', 'sel_chats')}`);
+        insert('assistant_sessions', `WHERE ${inList('chat_id', 'sel_chats')}`);
+
+        // studio sessions: unbound kept by id in sel_unbound; char-linked kept when char in sel_characters
+        if (ordinarySet.has('studio_sessions')) insertStudioSessions(snapDb, db);
+
+        insert('attachments',
+            `WHERE NOT (chat_id IS NULL AND studio_id IS NULL)
+               AND NOT (chat_id IS NULL AND studio_id IS NOT NULL AND studio_id NOT IN (SELECT id FROM main.studio_sessions))
+               AND NOT (chat_id IS NOT NULL AND chat_id NOT IN (SELECT v FROM temp."sel_chats") AND (studio_id IS NULL OR studio_id NOT IN (SELECT id FROM main.studio_sessions)))`);
+        insert('message_attachments', `WHERE message_id IS NOT NULL AND message_id IN (SELECT id FROM main.chat_messages)`);
+        if (includeConnections) insert('llm_profiles', `WHERE id IS NOT NULL AND id IN (SELECT v FROM temp."sel_connections")`);
+
+        // preserve sqlite_sequence for retained tables
+        try {
+            snapDb.exec('DELETE FROM sqlite_sequence');
+            snapDb.exec(`INSERT INTO sqlite_sequence (name, seq) SELECT name, seq FROM src.sqlite_sequence WHERE name IN (SELECT name FROM src.sqlite_master WHERE type='table')`);
+        } catch { /* no AUTOINCREMENT */ }
+
+        // trigger-maintained FTS: rebuild from retained rows, no shadow-table copying
+        for (const v of virtualNames) {
+            try { snapDb.exec(`INSERT INTO main.${sqlIdent(v)}(${sqlIdent(v)}) VALUES ('rebuild')`); } catch { /* not an FTS table */ }
+        }
+
+        snapDb.exec('COMMIT');
+        inTx = false;
+
+        // triggers + indexes last, after data + FTS rebuild; no full re-vacuum needed
+        for (const r of schema) if (r.type === 'trigger') { try { snapDb.exec(r.sql); } catch { /* trigger references optional table */ } }
+        for (const r of schema) if (r.type === 'index' && !r.name.startsWith('sqlite_') && !isShadow(r.name)) snapDb.exec(r.sql);
+
+        snapDb.pragma('secure_delete = ON');
+    } finally {
+        if (inTx) { try { snapDb.exec('ROLLBACK'); } catch { /* ignore */ } }
+        if (attached) { try { snapDb.exec('DETACH DATABASE src'); } catch { /* ignore */ } }
+        snapDb.close();
+    }
+    return tmpFile;
+}
+
+/** Keep studio_sessions: unbound by id in sel_unbound, char-linked when char in sel_characters. */
+function insertStudioSessions(snapDb, src) {
+    const cols = src.pragma(`table_xinfo("studio_sessions")`).filter(c => c.hidden === 0).map(c => c.name);
+    if (!cols.length) return;
+    const list = cols.map(sqlIdent).join(', ');
+    snapDb.exec(`
+        INSERT INTO main.studio_sessions (${list})
+        SELECT ${list} FROM src.studio_sessions
+        WHERE (char_id IS NULL AND id NOT IN (SELECT v FROM temp."sel_unbound"))
+           OR (char_id IS NOT NULL AND char_id IN (SELECT v FROM temp."sel_characters"))
+    `);
 }
 
 /**

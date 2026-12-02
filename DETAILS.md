@@ -16,7 +16,7 @@ This file records what `sigma-lan-sync` does, what changed in the current implem
 4. **Manifest fold.** Previously unplanned tables now affect `planSize`: `global_worlds`, `background_bindings`, and char-linked `x_*` extension rows (`ext` digests). No more syncing `globalWorlds`/`backgroundBindings`/`ext` on an empty plan, and no perpetual extension churn. **`x_*` are still not pruned in the snapshot.**
 5. **Optional gzip snapshot.** `/peer/db-snapshot` streams `zlib.createGzip()` when `Accept-Encoding` includes `gzip`; `peer.download(..., {compress:true})` inflates with `zlib.createGunzip`. `Content-Length` is omitted when compressed; `Vary`; non-2xx not compressed. **Only DB snapshot; media not compressed.**
 6. **Atomic output + cleanup.** `peer.download` writes `dst.tmp-...`, renames on success, removes partial temp on error; `dst` isn't truncated before completion. Snapshot `runPull` wraps `peer.download` in `try/finally` so `tmpSnap` is unlinked even if download fails.
-7. **#2 not done.** Source still does full `VACUUM INTO` → scrub → prune → `VACUUM`. Saved **network**, not source temp disk. (Deferred.)
+7. **#2 done (with fallback).** With `selection`, `createFilteredDbSnapshot` builds a **filtered snapshot in one pass** (schema-only + selected rows + scrub + rebuilt trigger FTS; **no full `VACUUM INTO` + prune + `VACUUM`**) inside a read transaction; falls back to `createLegacyDbSnapshot` (`VACUUM INTO` + scrub + `pruneSnapshot` + `VACUUM`) for in-memory sources, older schemas, or construction errors. **Still full source scan + digest; no `#1`.**
 
 **Honest limits:** still full scan + digests both sides; still full source temp copy + two vacuums; still not row/field-level diff; not every table is pruned; not no-op sync entirely (media scan + re-downloads); no compression for media; no resume; plain HTTP; signed but not encrypted. See §10.
 
@@ -82,7 +82,7 @@ For a pull from **source** into **target** (`runPull`):
 ### `server/sync.js`
 - **`datasetsOf`**, **`resolveMediaFile`**. 
 - **`runPull`**: §3. `note`, `errors`, `eachLimited`, `setImmediate`. 
-- **`createDbSnapshot(db, {includeConnections, includeSecrets, selection})`**: `VACUUM INTO`; `ATTACH`; scrub; `secure_delete`; reopen; `foreign_keys=OFF`; `pruneSnapshot`; `VACUUM`. **Full `VACUUM INTO` first.** 
+- **`createDbSnapshot(db, {includeConnections, includeSecrets, selection})`**: with `selection`, **`createFilteredDbSnapshot`** (schema-only + selected `INSERT SELECT` + scrub + `BEGIN` read tx + `foreign_keys=OFF` + rebuild trigger FTS + `secure_delete`, no `VACUUM`); `createLegacyDbSnapshot` fallback `VACUUM INTO` + `ATTACH` + scrub + `pruneSnapshot` + `VACUUM`. `createLegacyDbSnapshot` for no `selection`. **`pruneSnapshot`** still used by legacy. 
 - **`pruneSnapshot`**: `cell` selection; `notIn` preserves NULL; ordered; FK off. **Only listed tables pruned.** 
 - **`mergeSnapshotIntoDb`**: `ATTACH remote`; `foreign_keys=OFF`; `writableCols`, `upsertSql`; `adoptId`; `tablesWithColumn`; `adoptSetting`; `ensureWorldPlaceholder`; `nextLocalSnapId`; `heldKeysFor`; `pkKey`; `rowTimestamp`; `moveBlocker`; `remapAssistantIds`; `msgIdMap`; `attIdMap`; `seen*`; `plannedSettings`; `missingExtensions`; `ctx.report`. 
 - **`mergeDuplicateCharacter`**. 
@@ -118,8 +118,7 @@ For a pull from **source** into **target** (`runPull`):
 - local `saveDigestCache`. 
 
 **Source if `planSize>0`** (in addition):
-- full `VACUUM INTO` → **read ~N source + write ~N temp**. 
-- scan temp; scrub; `DELETE` pruned; `VACUUM` re-compact; temp disk. 
+- **#2 filtered:** read source; **no full `VACUUM INTO` + re-`VACUUM`**; schema-only + selected rows + scrub + rebuilt trigger FTS; **still full source read**; **not `#1`**. Fallback legacy: full `VACUUM INTO` → **read ~N + write ~N temp** → `DELETE` pruned → `VACUUM`. 
 - `fs.createReadStream` + gzip + send. 
 - `buildFileManifest`. 
 
@@ -132,7 +131,7 @@ For a pull from **source** into **target** (`runPull`):
 
 **`mergeSnapshotIntoDb` copies some unchanged always-whole tables again**, even when plan empty for them. 
 
-**I/O:** SQLite page cache reduces actual disk; but `VACUUM INTO` + `VACUUM` writes temp; target writes changed + always-whole; media reads/writes. No `fsync` counts modeled. 
+**I/O:** SQLite page cache reduces actual disk; **#2 filtered avoids `N` temp + re-`VACUUM`, not full source read**; fallback `VACUUM INTO` + `VACUUM` writes temp; target writes changed + always-whole; media reads/writes. No `fsync` counts modeled. 
 
 ---
 
@@ -174,7 +173,7 @@ All under `/api/ext/lan-sync`. **Nothing internet.**
 
 **Manifest response:** compact listing; **source→target only**. Target not sent. **No raw payloads.** 
 
-**Snapshot:** `POST /peer/db-snapshot` request (`datasets`,`includeConnections`,`includeSecrets`,`selection`). Response `application/x-sqlite3`, **`VACUUM` + `VACUUM INTO`, scrubbed, pruned, `VACUUM`**. **Optional `Content-Encoding: gzip`**. `Content-Length` only raw. **Streamed; not in memory; no ~2GB.** `planSize===0` none. Older peer no `selection` whole scrubbed. 
+**Snapshot:** `POST /peer/db-snapshot` request (`datasets`,`includeConnections`,`includeSecrets`,`selection`). Response `application/x-sqlite3`, **scrubbed; `selection` → filtered `createFilteredDbSnapshot`; no `VACUUM INTO`+`VACUUM`; fallback `VACUUM INTO` + `pruneSnapshot` + `VACUUM`**. **Optional `Content-Encoding: gzip`**. `Content-Length` only raw. **Streamed; not in memory; no ~2GB.** `planSize===0` none. Older peer no `selection` whole scrubbed. 
 
 **Media list:** `POST /peer/files-manifest`. `GET /peer/file/<kind>?path=`. Only `need`. `kind==='avatars'` + `kind==='personas'` `need=true`. `st.size !== rf.size`. **Streamed; not in memory; atomic.** No media compression. 
 
@@ -188,7 +187,7 @@ All under `/api/ext/lan-sync`. **Nothing internet.**
 
 ## 8. Snapshot trimming details (`pruneSnapshot`)
 
-After `VACUUM INTO`, scrub, then prune + `VACUUM`. **Only listed tables pruned; everything else remains whole.** 
+**Filtered `createFilteredDbSnapshot`:** schema-only + selected `INSERT SELECT` + scrub; **only listed tables filtered; everything else inserted once**; rebuild trigger FTS; **no `VACUUM`.** **Fallback `createLegacyDbSnapshot`:** `VACUUM INTO` → scrub → `pruneSnapshot` → `VACUUM`; only listed pruned; `VACUUM` removes free pages. **Only listed tables filtered; everything else remains whole.** 
 
 **Scrub always:** `changes`; `x_lan_sync_*`; `llm_profiles` unless `includeConnections`; non-allowlisted `settings`; `app_store`; secrets unless opt-in; `activeChatId`/`mobile*`/`ext:lan-sync:*`; keep `activePersonaId`/`activePresetId`. 
 
@@ -199,7 +198,7 @@ After `VACUUM INTO`, scrub, then prune + `VACUUM`. **Only listed tables pruned; 
 
 **Not pruned by `selection` (still scrubbed where applicable):** `personas`, `presets`, `tags`, `persona_worlds`, `world_sources`, `char_aliases`, `global_worlds`, `backgrounds`, `background_bindings`, **all `x_*` (except `x_lan_sync_*` data emptied)**. `settings` is not selection-pruned but **allowlisted**; `app_store` is not selection-pruned but **allowlisted**. 
 
-**Not explicitly pruned (subtle):** SQLite `sqlite_sequence`, `version_seq`, `search_terms`, `search_terms_pending`, `characters_fts_source`, other app tables not listed. Full `VACUUM INTO` copies; `VACUUM` keeps. **FTS shadow tables are not directly pruned; trigger-maintained FTS tables may shrink indirectly when pruned source rows fire `AFTER DELETE` triggers**, but `search_terms` isn’t necessarily cleaned. Target doesn’t read remote FTS, but **network carries whatever remains**. **`x_*` always shipped.** `VACUUM` removes **free pages**, not unneeded tables. 
+**Not filtered (subtle):** SQLite `sqlite_sequence`, `version_seq`, `search_terms`, `search_terms_pending`, `characters_fts_source`, other app tables not listed. `sqlite_sequence` copied (filtered) / `VACUUM` kept (legacy). **FTS shadow tables aren’t copied in filtered mode; trigger FTS is `INSERT(fts) VALUES('rebuild')`**; `search_terms` isn’t necessarily cleaned. Target doesn’t read remote FTS, but **network carries whatever remains**. **`x_*` always shipped.** `VACUUM` removes **free pages**, not unneeded tables. 
 
 **FKs off** in snapshot prune + merge; pruned FKs can dangle; merge tolerates. 
 
@@ -222,8 +221,8 @@ After `VACUUM INTO`, scrub, then prune + `VACUUM`. **Only listed tables pruned; 
 
 ## 10. Findings / limits (honest)
 
-- **Not `wildly faster` guaranteed.** Full scan + digest + `VACUUM INTO` + `VACUUM` + local writes remain; FTS triggers; always-unpruned tables + `x_*` + FTS shadow; media rechecks; no-op still manifest + media. **Network reduced; total work not.** 
-- **No `#2`.** Source full `VACUUM INTO` + `VACUUM`. 
+- **Not `wildly faster` guaranteed.** Full scan + digest + local writes remain; `VACUUM INTO` + `VACUUM` only legacy fallback; FTS triggers; always-unpruned tables + `x_*` + FTS shadow; media rechecks; no-op still manifest + media. **Network reduced; total work not fully.** 
+- **`#2` filtered snapshot, not `#1`.** `selection` builds filtered one-pass; **still full source scan + digest**; **no full `VACUUM INTO`+`VACUUM` in filtered mode**; fallback legacy; **no source-temp saving when fallback**; `U` unpruned remains. 
 - **No `#4`.** Changed chat = `syncChatFull` **wipe+reinsert all messages**; changed world = replace entries; changed card = full card; `global_worlds` rebuilt; `background_bindings` `INSERT OR REPLACE`. 
 - **No `#1`.** No persistent last-sync; no reliable “nothing can have changed”; full scan. 
 - **No `#3`.** Unpruned tables + `x_*`. 
@@ -248,12 +247,12 @@ After `VACUUM INTO`, scrub, then prune + `VACUUM`. **Only listed tables pruned; 
 ### Terms
 - `N` = source DB bytes. `M` = media bytes. `C` = changed-row bytes. `U` = bytes remaining in tables not explicitly pruned (app tables, `x_*`, FTS shadows, `version_seq`, `search_terms`, etc.). `A` = always-whole core bytes. `S` = allowlisted `settings`/`app_store`. `G` = gzip ratio. `k` = number of changed items. `L` = LAN bytes/s. `D` = disk bytes/s. `R` = manifest + selection overhead. `T` = app trigger cost. 
 
-**Full scan** ~read `N`. **Digest** ~`N`. **`VACUUM INTO`** ~read `N` + write `N`. **Prune scan + `VACUUM`** ~read/write `(snapshot_payload)`. **Target merge** ~read payload + write `C` + write always-whole + `T`. **No-op** ~read `2N`, no `VACUUM`. **Media** ~stat all + `M_fetch`. 
+**Full scan** ~read `N`. **Digest** ~`N`. **#2 filtered** ~read `N` source + write `payload`, no `N` temp + re-`VACUUM`. **Fallback `VACUUM INTO`** ~read `N` + write `N`, then `payload`. **Target merge** ~read payload + write `C` + write always-whole + `T`. **No-op** ~read `2N`, no `VACUUM`. **Media** ~stat all + `M_fetch`. 
 
 **Rough total local disk**:
 - `planSize===0`: ~`2N` read; no `N` temp; media stats.
-- `planSize>0`: ~`3N` read + `N` temp write + `payload` read/write + `C/A/U` target write.
-- `first sync`: ~`N` source + `N` temp + `N_payload` + `N` target + FTS; no-op none. 
+- `planSize>0`: ~`2N` read + `payload` read/write + `C/A/U` target write (**#2**); fallback adds `N` temp + `payload`. 
+- `first sync`: ~`N` source + `N_payload` + `N` target + FTS (**#2 filtered**); fallback adds `N` temp; no-op none. 
 
 **Rough network**:
 - `no-op`: `R` + `files-manifest` + `M_recheck`; no DB payload. 
@@ -262,7 +261,7 @@ After `VACUUM INTO`, scrub, then prune + `VACUUM`. **Only listed tables pruned; 
 - `compressed` `L` applies to payload; `M` usually not compressed. 
 
 **Rough time** (local + network + `T`; `R/T` floor):
-`t ≈ max(2N/D_read + N/D_write + payload/D + target_write/D, network/L, media/L+media/D, triggers)`. Current no-op drops `payload`; current #5 drops `payload/L→payload/(L×G)`; **not** `N→0` locally. 
+`t ≈ max(2N/D_read + payload/D + target_write/D, network/L, media/L+media/D, triggers)`. **#2** drops `N/D_write` temp + re-vacuum in filtered mode; fallback adds `N/D_write`. No-op drops `payload`; **#5** `payload/L→payload/(L×G)`; **not** `N→0` locally. 
 
 ### Table
 
@@ -270,13 +269,13 @@ After `VACUUM INTO`, scrub, then prune + `VACUUM`. **Only listed tables pruned; 
 |---|---|---|---|
 | **No-op, `planSize===0`, `N=2 GB`, no media** | ~read `2N` + digests + manifest; no `VACUUM`; no merge. | `R` + files list; **no DB payload**; no persona re-download if dataset off. | Fast if local; but **not zero**. HDD ~`2N/D`; NVMe lower; no network floor. |
 | **No-op but personas re-download / avatars re-check** | `2N` + `buildFileManifest`. | `R` + `M_persona_avatar` + maybe avatars; no DB. | media floor. |
-| **`N=2 GB`, one-character card edit, later sync, no media bytes changed** | ~`2N` scan; `VACUUM INTO` `+N`; `VACUUM`; `syncMeta=card||meta` reapply char tags/worlds/provider; always-whole + `x_*`; no chat scan avoidance. | `R` + small snapshot `C+A+U` + gzip; **avatar may re-download if card changed**; `files-manifest`. | local `~3N/D` + `payload/D` + `T`; network small. **Not necessarily “wildly” faster on fast local; huge vs old full-DB network.** |
-| **`N=2 GB`, one-chat-message edit in a huge chat** | `2N`; chat digest reads all messages; `VACUUM_INTO N`; `syncChatFull` **wipe+reinsert whole selected chat**; `x_*`; etc. | `R` + `chat + messages + attachments + ...` + `A+U` + gzip. | scales with **selected chat size + N local + U**, not one message. |
-| **`N=2 GB`, `k` small changes** | `2N` + `VACUUM N`; `k` applied + `A+U`. | `R` + `kC + A+U + media`. | `k=1` vs `k=many` mostly `C` + `U`. |
-| **Chat-heavy `N=2 GB` (huge `chat_messages`, huge `chat_messages_fts`)** | message digest; `VACUUM`; no explicit FTS rebuild; trigger-maintained FTS may shrink indirectly. | `A+U`; `x_*`; FTS shadows sent if remaining; `search_terms` not guaranteed clean. | `U` can dominate; target still reads `2N`. |
+| **`N=2 GB`, one-character card edit, later sync, no media bytes changed** | ~`2N` scan; **#2** filtered payload write; no `VACUUM INTO`+`VACUUM`; `syncMeta=card||meta` reapply char tags/worlds/provider; always-whole + `x_*`; no chat scan avoidance. | `R` + small snapshot `C+A+U` + gzip; **avatar may re-download if card changed**; `files-manifest`. | local `~2N/D + payload/D + T`; network small. **Not necessarily “wildly” faster on fast local; huge vs old full-DB network.** |
+| **`N=2 GB`, one-chat-message edit in a huge chat** | `2N`; chat digest reads all messages; **#2** filtered payload write; `syncChatFull` **wipe+reinsert whole selected chat**; `x_*`; etc. | `R` + `chat + messages + attachments + ...` + `A+U` + gzip. | scales with **selected chat size + N local + U**, not one message. |
+| **`N=2 GB`, `k` small changes** | `2N` + filtered payload write; `k` applied + `A+U`. | `R` + `kC + A+U + media`. | `k=1` vs `k=many` mostly `C` + `U`. |
+| **Chat-heavy `N=2 GB` (huge `chat_messages`, huge `chat_messages_fts`)** | message digest; **#2** `chat_messages` filtered; trigger FTS rebuilt on retained; no explicit sync FTS rebuild. | `A+U`; `x_*`; `search_terms` not guaranteed clean. | `U` can dominate; target still reads `2N`. |
 | **Extension-heavy `N`, huge `x_*` / app_store** | `x_*` read + digest; `x_*` not pruned; `app_store` allowlisted. | `x_*` + `app_store` + `A`; gzip; `ext` can plan. | **C2 limited.** |
-| **First sync `N=2 GB`, empty target, no media** | `2N` + `VACUUM N` + `N` target + FTS triggers. | `R` + `~N_cleaned+A+U` + gzip. | LAN `~payload/L`; local `~3N/D+N_target/D+T`; **no ~2GB Buffer**. |
-| **First sync `N=2 GB` + `M=10 GB` media** | `N + M` source read; DB `VACUUM`; target DB + `M`. | `payload + M`. | **media dominates**; streamed; `eachLimited(4)`; no memory spike. |
+| **First sync `N=2 GB`, empty target, no media** | `2N` + `N_payload` + `N` target + FTS triggers. | `R` + `~N_cleaned+A+U` + gzip. | LAN `~payload/L`; local `~2N/D + payload/D + N_target/D + T`; **no ~2GB Buffer**. |
+| **First sync `N=2 GB` + `M=10 GB` media** | `N + M` source read; **#2** DB payload; target DB + `M`. | `payload + M`. | **media dominates**; streamed; `eachLimited(4)`; no memory spike. |
 | **Small DB `N=5 MB`, huge `M=2 GB` media** | DB trivial; `buildFileManifest`. | DB small + `M_fetch`. | media/L + disk; no DB issue. |
 | **Large always-whole small-table `A`, small `N_core`** | scan `A`. | `A` always + `C`. | `A`. |
 
@@ -294,7 +293,7 @@ Assume no cache, no app writes, no evolutia extras, no `x_*`, raw `Content-Lengt
 
 ## 12. Implementation status & tests
 
-**Current:** #7a + #5 + shared cleanup done. **#2 skipped**; no #1/#3/#4/#6. `node --check`. **54/54** on Node **v22.23.5**, `SIGMA_DIR=...\ProjectSigma`, `evolutia` sibling. 
+**Current:** #7a + #5 + shared cleanup + **#2 filtered snapshot + legacy fallback** done. No #1/#3/#4/#6. `node --check`. **54/54** on Node **v22.23.5**, `SIGMA_DIR=...\ProjectSigma`, `evolutia` sibling. 
 
 ```bash
 node --check server/*.js
