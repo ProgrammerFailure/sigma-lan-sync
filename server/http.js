@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { signHeaders } from './crypto.js';
@@ -118,9 +119,11 @@ export function peerClient({ address, deviceId, secret }) {
      * up on it; this waits as long as the pair is alive and the caller's signal allows. `timeout` (ms, 0 = none)
      * adds a deadline; `compress` asks for gzip and transparently inflates it. The write is atomic: a temp file
      * is renamed onto `dst` only on success, and partial output is removed on error. `dst` itself is never
-     * truncated before the response is complete.
+     * truncated before the response is complete. `onProgress({received,written,total,compressedTotal,encoded})`
+     * is called as bytes arrive: `received` counts wire bytes, `written` counts bytes after inflation, and
+     * `total` is the inflated size when the server named it (`x-snapshot-length`), else the wire size.
      */
-    const download = async (routePath, { dst, method = 'POST', json, signal, timeout = 0, compress = false } = {}) => {
+    const download = async (routePath, { dst, method = 'POST', json, signal, timeout = 0, compress = false, onProgress } = {}) => {
         const full = `${EXT_ROOT}${routePath}`;
         const bodyText = method === 'GET' ? '' : JSON.stringify(json ?? {});
         const headers = sign(method, full, bodyText);
@@ -168,7 +171,32 @@ export function peerClient({ address, deviceId, secret }) {
                     tmpDst = `${dst}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
                     const out = fs.createWriteStream(tmpDst);
                     const encoded = String(resp.headers['content-encoding'] || '').toLowerCase();
-                    const streams = encoded === 'gzip' ? [resp, createGunzip(), out] : [resp, out];
+                    // `x-snapshot-length` is the uncompressed size the sender knows before it gzips
+                    const wireTotal = Number(resp.headers['content-length']) || 0;
+                    const fullTotal = Number(resp.headers['x-snapshot-length']) || 0;
+                    let received = 0;
+                    let written = 0;
+                    const report = () => {
+                        if (typeof onProgress !== 'function') return;
+                        try {
+                            onProgress({
+                                received,
+                                written,
+                                total: encoded === 'gzip' ? fullTotal : wireTotal,
+                                compressedTotal: encoded === 'gzip' ? wireTotal : 0,
+                                encoded: encoded === 'gzip',
+                            });
+                        } catch { /* a progress listener must not break the transfer */ }
+                    };
+                    const countIn = new Transform({
+                        transform(chunk, _encoding, done) { received += chunk.length; report(); done(null, chunk); },
+                    });
+                    const countOut = new Transform({
+                        transform(chunk, _encoding, done) { written += chunk.length; report(); done(null, chunk); },
+                    });
+                    const streams = encoded === 'gzip'
+                        ? [resp, countIn, createGunzip(), countOut, out]
+                        : [resp, countIn, countOut, out];
                     pipeline(streams).then(() => {
                         if (settled) return;
                         try {

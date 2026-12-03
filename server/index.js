@@ -757,6 +757,8 @@ export function register(router, ctx) {
             const stat = fs.statSync(tmpFile);
             res.setHeader('Content-Type', 'application/x-sqlite3');
             res.setHeader('Vary', 'Accept-Encoding');
+            // the plain size, even when gzip is chosen below, so the puller can show real byte progress
+            res.setHeader('X-Snapshot-Length', String(stat.size));
             const stream = fs.createReadStream(tmpFile);
             const cleanup = () => {
                 if (tmpFile) {

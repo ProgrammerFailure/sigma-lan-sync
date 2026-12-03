@@ -1,6 +1,6 @@
 # LAN Sync — Details
 
-This file records what `sigma-lan-sync` does, what changed in the current implementation, and **how much information is processed, compared, and sent**. The numbers below are **rough, order-of-magnitude estimates, not benchmarks**. No speed was measured; **54/54 tests pass** (Node 22 + current Project Σ + `evolutia` sibling). See `README.md` for install/use.
+This file records what `sigma-lan-sync` does, what changed in the current implementation, and **how much information is processed, compared, and sent**. The numbers below are **rough, order-of-magnitude estimates, not benchmarks**. No speed was measured; **55/55 tests pass** (Node 22 + current Project Σ + `evolutia` sibling). See `README.md` for install/use.
 
 ---
 
@@ -45,16 +45,29 @@ This file records what `sigma-lan-sync` does, what changed in the current implem
 For a pull from **source** into **target** (`runPull`):
 
 1. datasets selected; `includeSecrets`; `dryRun`.
-2. `note('Scanning the other device')`; **POST `/peer/manifest`** source → returns source `buildManifestFromDb`. 
-3. `note('Scanning this library')`; build **target** manifest locally (`buildManifestFromDb`). 
-4. `note('Comparing')`; `alignSource(theirs, target, aliases)`; `makePlan(...)`; `planCounts`; `planSize`. 
-5. `dryRun` → return `{counts, errors, aliases, missingExtensions}`. 
-6. If `planSize === 0`, **no snapshot + no merge**. 
-7. If `planSize > 0`: `note('Downloading database snapshot')`; `planSelection(plan, aligned.source)`; **`peer.download('/peer/db-snapshot')`** `POST`, signed; `compress:true`; `datasets`, `includeConnections`, `includeSecrets`, `selection`. `note('Applying database changes')`; `mergeSnapshotIntoDb(...)`; `remoteStudioIds`/`remoteAsstIds`; `tmpSnap` cleanup. 
-8. `note('Checking media files')`; **POST `/peer/files-manifest`**; `buildFileManifest`; remap ids; `need`; **`eachLimited(4)`**; `peer.download('/peer/file/...', {method:'GET', dst, timeout:120_000})`; `mkdir`, atomic rename; clear avatar thumbs; `filesToRename`; `filesToDelete`. 
-9. `setImmediate`; return `{counts, errors, aliases, missingExtensions}`. 
+2. `note('Scanning the other device')`; **POST `/peer/manifest`** source → returns source `buildManifestFromDb`. Indeterminate: a full scan has no row/byte total. 
+3. `note('Scanning this library')`; build **target** manifest locally (`buildManifestFromDb`). Indeterminate. 
+4. `note('Comparing')`; `alignSource(theirs, target, aliases)`; `makePlan(...)`; `planCounts`; `planSize`. Indeterminate. 
+5. `dryRun` → `note('Check complete')`; return `{counts, errors, aliases, missingExtensions}`. 
+6. If `planSize === 0`, **no snapshot + no merge**; `note('Nothing changed — skipping the database copy')`. 
+7. If `planSize > 0`: `note('Preparing database snapshot on the other device')` (the source builds it before the first byte, so this is the only honest state); `planSelection(plan, aligned.source)`; **`peer.download('/peer/db-snapshot')`** `POST`, signed; `compress:true`; `datasets`, `includeConnections`, `includeSecrets`, `selection`; **`onProgress`** switches to `Downloading database snapshot — x of y` (`X-Snapshot-Length` = plain size, `written` = inflated bytes; gzip has no `Content-Length`; older peer → indeterminate). `note('Applying database changes')`; `mergeSnapshotIntoDb(...)`; `remoteStudioIds`/`remoteAsstIds`; `tmpSnap` cleanup; `note('Database changes applied')`. The merge is **one synchronous transaction**, so it cannot emit live progress without losing atomicity; the bar jumps from applying to complete. 
+8. `note('Checking media files')`; **POST `/peer/files-manifest`**; `buildFileManifest`; remap ids; `need`; if nothing to fetch `note('Media files are up to date')`; **`eachLimited(4)`**; `peer.download('/peer/file/...', {method:'GET', dst, timeout:120_000})`; `mkdir`, atomic rename; clear avatar thumbs; `filesToRename`; `filesToDelete`. Each file is counted **after it settles** (`Downloaded k of n`), not when it starts. 
+9. `setImmediate`; `note('Sync complete')` (or `Finished with k error(s)`); return `{counts, errors, aliases, missingExtensions}`. 
 
 **“Sync”** can run `runPull` one direction, the reverse, or both (UI/buttons). Reverse pull after no changes finds `planSize===0`. Auto-sync uploads. 
+
+### Progress reporting
+
+`progress({done,total,note})` drives the peer card. `total=0` renders an **indeterminate** bar, not `0%`. Units change per phase, so the bar resets rather than pretending one scale covers everything:
+
+- **scan/compare:** indeterminate (a full manifest scan has no cheap row/byte total).
+- **snapshot:** bytes, from `peer.download`'s `onProgress`; gzip uses the plain `X-Snapshot-Length` and counts inflated bytes, so the percentage is of the file that will be merged.
+- **applying:** one synchronous transaction; it can only go from “applying” to “applied”. Live ticks would need chunked transactions and lose atomicity.
+- **media:** files, counted after each download settles (`eachLimited(4)`), never when it starts.
+- **no-op:** `planSize===0` says “Nothing changed — skipping the database copy”, not a stuck 0%.
+- **finish:** `Sync complete`, or `Finished with k error(s)`. 
+
+The **source** still cannot report snapshot-preparation progress: `/peer/db-snapshot` builds the snapshot before the first response byte, so the puller only sees “downloading” once bytes start. `VACUUM` has no progress callback. 
 
 ---
 
@@ -81,7 +94,7 @@ For a pull from **source** into **target** (`runPull`):
 
 ### `server/sync.js`
 - **`datasetsOf`**, **`resolveMediaFile`**. 
-- **`runPull`**: §3. `note`, `errors`, `eachLimited`, `setImmediate`. 
+- **`runPull`**: §3. `note(text, done, total)`; phases `scanning` → `comparing` → `downloading-snapshot` (bytes) → `applying` (one transaction, no live ticks) → `checking-media`/`downloading-media` (files) → `done`; `errors`, `eachLimited`, `setImmediate`. `total=0` means indeterminate, not 0%. 
 - **`createDbSnapshot(db, {includeConnections, includeSecrets, selection})`**: with `selection`, **`createFilteredDbSnapshot`** (schema-only + selected `INSERT SELECT` + scrub + `BEGIN` read tx + `foreign_keys=OFF` + rebuild trigger FTS + `secure_delete`, no `VACUUM`); `createLegacyDbSnapshot` fallback `VACUUM INTO` + `ATTACH` + scrub + `pruneSnapshot` + `VACUUM`. `createLegacyDbSnapshot` for no `selection`. **`pruneSnapshot`** still used by legacy. 
 - **`pruneSnapshot`**: `cell` selection; `notIn` preserves NULL; ordered; FK off. **Only listed tables pruned.** 
 - **`mergeSnapshotIntoDb`**: `ATTACH remote`; `foreign_keys=OFF`; `writableCols`, `upsertSql`; `adoptId`; `tablesWithColumn`; `adoptSetting`; `ensureWorldPlaceholder`; `nextLocalSnapId`; `heldKeysFor`; `pkKey`; `rowTimestamp`; `moveBlocker`; `remapAssistantIds`; `msgIdMap`; `attIdMap`; `seen*`; `plannedSettings`; `missingExtensions`; `ctx.report`. 
@@ -92,12 +105,12 @@ For a pull from **source** into **target** (`runPull`):
 - **`localBase`, `remoteIp`, `listenInfo`, `reachableAddresses`.** 
 - **`localClient`**: own API; `fetch`. 
 - **`peerClient({address, deviceId, secret})`**: `http://`; `signHeaders`; **`request`**; **`json`**; **`download`**. 
-- **`download`**: `GET/POST`; `json`; `Content-Length`; `Accept-Encoding`; `signal` + `timeout`; `node:http`; `pipeline`; `createGunzip`; non-2xx; `.status`; atomic `tmp`; `rename`; `unlink`; `mkdir`. 
+- **`download`**: `GET/POST`; `json`; `Content-Length`; `Accept-Encoding`; `signal` + `timeout`; `node:http`; `pipeline`; `createGunzip`; **`onProgress({received,written,total,compressedTotal,encoded})`** via counting `Transform`s (wire bytes before gunzip, inflated bytes after); non-2xx; `.status`; atomic `tmp`; `rename`; `unlink`; `mkdir`. 
 - **`withTimeout`**: `AbortSignal.any` + `AbortSignal.timeout`. 
 - `pipeline` uses `node:stream/promises`. `node:zlib`. 
 
 ### `server/index.js`
-- `signed`. **`/peer/manifest`**; **`/peer/db-snapshot`** (`selection`, scrub opts; `Vary`; optional gzip; `Content-Length` raw; stream; cleanup); **`/peer/files-manifest`**; **`/peer/file/:kind`** (`resolveMediaFile`, `fs`, `Readable`); pairing; pull/upload; status. 
+- `signed`. **`/peer/manifest`**; **`/peer/db-snapshot`** (`selection`, scrub opts; `Vary`; optional gzip; `Content-Length` raw; **`X-Snapshot-Length` plain size**; stream; cleanup); **`/peer/files-manifest`**; **`/peer/file/:kind`** (`resolveMediaFile`, `fs`, `Readable`); pairing; pull/upload; status. 
 
 ### `server/crypto.js`
 - `canon`, `sha256`, `hmac`, `safeEqual`, `signHeaders`, X25519 `keyPair`/`deriveSecret`, `shortCode`. 
@@ -293,7 +306,7 @@ Assume no cache, no app writes, no evolutia extras, no `x_*`, raw `Content-Lengt
 
 ## 12. Implementation status & tests
 
-**Current:** #7a + #5 + shared cleanup + **#2 filtered snapshot + legacy fallback** done. No #1/#3/#4/#6. `node --check`. **54/54** on Node **v22.23.5**, `SIGMA_DIR=...\ProjectSigma`, `evolutia` sibling. 
+**Current:** #7a + #5 + shared cleanup + **#2 filtered snapshot + legacy fallback** + **honest progress** done. No #1/#3/#4/#6. `node --check`. **55/55** on Node **v22.23.5**, `SIGMA_DIR=...\ProjectSigma`, `evolutia` sibling. 
 
 ```bash
 node --check server/*.js

@@ -223,8 +223,16 @@ export function createPanel(ctx) {
             let state = '';
             if (busy) {
                 const pr = job.progress;
-                const pct = pr?.total ? ` ${Math.round((pr.done / pr.total) * 100)}%` : '';
-                state = `<p class="ls-line"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> ${esc(pr?.note || (job.status === 'queued' ? 'Waiting to start' : 'Syncing'))}${pct}</p>`;
+                const total = Number(pr?.total) || 0;
+                const done = Number(pr?.done) || 0;
+                const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((done / total) * 100))) : null;
+                const label = pr?.note || (job.status === 'queued' ? 'Waiting to start' : 'Syncing');
+                // total=0 means the phase has no count (scanning, or a peer that sent no length): animate rather than
+                // show a made-up 0%. A real total gets a bar that only moves on actual progress.
+                const bar = pct == null
+                    ? '<div class="ls-progress is-indeterminate" aria-hidden="true"><span></span></div>'
+                    : `<div class="ls-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="${esc(label)}"><span style="width:${pct}%"></span></div>`;
+                state = `<p class="ls-line"><i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> ${esc(label)}${pct == null ? '' : ` ${pct}%`}</p>${bar}`;
             } else if (job?.status === 'failed') {
                 state = `<p class="ls-line is-error">${esc(job.error || 'The last sync failed')}</p>`;
             }

@@ -19,6 +19,15 @@ import { sha256 } from './crypto.js';
 
 const enc = encodeURIComponent;
 
+/** 1234567 -> "1.2 MB"; progress notes only, not a precise unit. */
+function fmtBytes(n) {
+    const v = Number(n) || 0;
+    if (v < 1024) return `${v} B`;
+    if (v < 1024 * 1024) return `${(v / 1024).toFixed(v < 10 * 1024 ? 1 : 0)} KB`;
+    if (v < 1024 * 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(v / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 const datasetsOf = (o) => DATASETS.filter(d => o[d] !== false);
 
 /**
@@ -386,7 +395,10 @@ export async function runPull({ db, paths, ctx, peer, store, options, aliases = 
     const previewMissingExts = Array.isArray(remoteExtEntry?.extensions)
         ? remoteExtEntry.extensions.filter(id => typeof id === 'string' && !installed.has(id))
         : [];
-    if (options.dryRun) return { counts, errors: [], aliases: known, missingExtensions: previewMissingExts };
+    if (options.dryRun) {
+        note('Check complete');
+        return { counts, errors: [], aliases: known, missingExtensions: previewMissingExts };
+    }
 
     const totalChanges = planSize(plan);
     const errors = [];
@@ -399,11 +411,27 @@ export async function runPull({ db, paths, ctx, peer, store, options, aliases = 
     // Nothing planned means nothing for the merge to copy: skip the snapshot request and the merge entirely.
     if (totalChanges > 0) {
         // Download the remote SQLite snapshot and merge all selected datasets inside one transaction
-        note('Downloading database snapshot', 0, Math.max(1, totalChanges));
+        note('Preparing database snapshot on the other device');
         // Written straight to disk: a first sync of a large library is still many gigabytes, and holding it in a
         // Buffer both doubles the memory and hits the buffer size limit. node:http also waits out a slow VACUUM,
         // where fetch would give up on the headers after five minutes.
         const tmpSnap = path.join(os.tmpdir(), `sigma-lan-sync-in-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
+        // Byte progress: gzip has no Content-Length, so the sender also names the plain size in X-Snapshot-Length
+        // and we count inflated bytes. Without that header (older peer) it stays indeterminate rather than lying.
+        let lastSnapPct = -1;
+        let lastSnapAt = 0;
+        const onSnapshotProgress = (p) => {
+            const total = Number(p.total) || 0;
+            const done = total > 0 ? Math.min(Number(p.written || p.received) || 0, total) : 0;
+            const pct = total > 0 ? Math.floor((done / total) * 100) : -1;
+            const now = Date.now();
+            if (pct >= 0 && pct === lastSnapPct && now - lastSnapAt < 400) return;
+            if (pct < 0 && now - lastSnapAt < 400) return;
+            lastSnapPct = pct;
+            lastSnapAt = now;
+            if (total > 0) note(`Downloading database snapshot — ${fmtBytes(done)} of ${fmtBytes(total)}`, done, total);
+            else note(`Downloading database snapshot — ${fmtBytes(p.written || p.received || 0)}`);
+        };
         try {
             await peer.download('/peer/db-snapshot', {
                 dst: tmpSnap,
@@ -417,8 +445,11 @@ export async function runPull({ db, paths, ctx, peer, store, options, aliases = 
                 signal,
                 // gzip on the wire; inflated back to a plain sqlite file before the merge
                 compress: true,
+                onProgress: onSnapshotProgress,
             });
 
+            // The merge is one synchronous transaction, so it cannot report live progress without splitting the
+            // transaction (and losing atomicity); it goes from "applying" to complete in one step instead.
             note('Applying database changes', 0, Math.max(1, totalChanges));
             const mergeOut = mergeSnapshotIntoDb({
                 db,
@@ -439,9 +470,12 @@ export async function runPull({ db, paths, ctx, peer, store, options, aliases = 
             filesToRename = mergeOut.filesToRename || [];
             personaAdopted = mergeOut.personaAdopted || new Map();
             if (mergeOut.missingExtensions.length) missingExtensions = mergeOut.missingExtensions;
+            note('Database changes applied', Math.max(1, totalChanges), Math.max(1, totalChanges));
         } finally {
             try { fs.unlinkSync(tmpSnap); } catch { /* ignore */ }
         }
+    } else {
+        note('Nothing changed — skipping the database copy');
     }
 
     // A persona that took the source's id in Mirror brings its avatar file along (before any delete of that name)
@@ -501,9 +535,9 @@ export async function runPull({ db, paths, ctx, peer, store, options, aliases = 
         if (need) toFetch.push({ ...rf, localRel, dstFull });
     }
 
+    if (!toFetch.length) note('Media files are up to date');
     let fileDone = 0;
     await eachLimited(toFetch, 4, async (item) => {
-        fileDone++;
         note(`Downloading ${item.kind}/${item.localRel}`, fileDone, toFetch.length);
         try {
             // streamed straight to disk, atomic temp + rename inside peer.download; no whole-file Buffer
@@ -524,11 +558,16 @@ export async function runPull({ db, paths, ctx, peer, store, options, aliases = 
             if (signal?.aborted) throw e;
             errors.push({ what: `${item.kind}/${item.relPath}`, error: e.message || String(e) });
         }
+        // Counted after the file settles, so the bar never claims a download that is still in flight
+        fileDone++;
+        const failed = errors.length;
+        note(`Media files: ${fileDone} of ${toFetch.length} done${failed ? ` (${failed} failed)` : ''}`, fileDone, toFetch.length);
     }, signal);
 
     // Allow setImmediate server event listeners (e.g. Evolutia's rebuildCardsTable) to finish before the pull resolves
     await new Promise(r => setImmediate(r));
 
+    note(errors.length ? `Finished with ${errors.length} error${errors.length === 1 ? '' : 's'}` : 'Sync complete', 1, 1);
     return { counts, errors, aliases: known, missingExtensions };
 }
 
